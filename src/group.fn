@@ -1,0 +1,827 @@
+package kafka
+
+import octets
+import std.concurrent
+import std.text
+import std.time
+import vec
+
+// How to read topics together with others.
+@concurrent.Transferable()
+struct Rules {
+    // Holds the name of the group. Each record goes to one of its members.
+    Name String
+    // Holds the topics to read.
+    Topics vec.Vec<String>
+    // Tells where to start in a partition for which the group has committed
+    // nothing yet.
+    From From
+    // Holds how long a member may be silent until the others take over its
+    // partitions. Brokers allow from 6 seconds to 30 minutes.
+    Silence time.Duration
+}
+
+// Returns rules for a group that starts with the oldest records.
+fn GroupFor(name String, topic String) Rules {
+    var topics = vec.New<String>()
+    topics.Push(text.Copy(topic))
+    Rules {
+        Name = text.Copy(name)
+        Topics = topics
+        From = .Oldest
+        Silence = time.Seconds(45)
+    }
+}
+
+// Records of one partition that came for a group.
+@concurrent.Transferable()
+struct Batch {
+    // Holds the topic.
+    Topic String
+    // Holds the partition.
+    Partition u64
+    // Holds the records in order. There is at least one.
+    Records vec.Vec<Record>
+    // Counts the records that come after these for now.
+    Behind i64
+    next i64
+    round i64
+}
+
+// What a group brings.
+enum Event {
+    // Holds records to work on. Commit the batch when that is done.
+    Records(batch Batch)
+    // Something does not work. The group keeps trying.
+    Trouble(error Error)
+}
+
+struct done {
+    fault Option<Error>
+}
+
+struct commitOrder {
+    topic String
+    partition u64
+    next i64
+    round i64
+    reply Sender<done>
+}
+
+// What tasks want from the one that is in the group.
+enum order {
+    Commit(one commitOrder)
+    Leave(reply Sender<done>)
+}
+
+// Says how far a group has come.
+@concurrent.Transferable()
+struct Member {
+    orders Sender<order>
+
+    // Returns another one for the same group, for another task.
+    fn Clone(self) Member {
+        Member { orders = self.orders.clone() }
+    }
+
+    // Tells the group that the work on a batch, and on all before it of the
+    // same partition, is done. Whoever reads the partition next goes on after
+    // it. It fails with code 22 when the partition went to another member in
+    // the meantime, who then gets the records too.
+    fn Commit(self, batch Batch) Task<Result<void, Error>> {
+        const Channel { sender receiver } = channel<done>(1)
+        const one = commitOrder {
+            topic = text.Copy(batch.Topic)
+            partition = batch.Partition
+            next = batch.next
+            round = batch.round
+            reply = sender
+        }
+        const what order = .Commit(one = one)
+        spawn command(self.orders.clone(), $what, $receiver)
+    }
+
+    // Leaves the group, so that others take over at once. No more events
+    // come.
+    fn Leave(self) Task<Result<void, Error>> {
+        const Channel { sender receiver } = channel<done>(1)
+        const what order = .Leave(reply = sender)
+        spawn command(self.orders.clone(), $what, $receiver)
+    }
+}
+
+task command(
+    $orders Sender<order>,
+    $what order,
+    $answers Receiver<done>
+) Result<void, Error> {
+    const sent = orders.send($what)
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = answers.receive()
+    const got = received else {
+        return .Err(.Gone)
+    }
+    const done { fault } = got
+    const error = fault else {
+        return .Ok
+    }
+    .Err(error)
+}
+
+// Reads topics together with the other members of a group.
+struct Group {
+    // Gives records and troubles. When nobody takes them, no more are read.
+    Events Receiver<Event>
+    // Says how far the group has come. Give other tasks a clone of it.
+    Member Member
+    // Holds the task that is in the group. It ends when this is dropped.
+    Running Task<void>
+}
+
+// Joins a group. It stays in it through lost connections until `Leave`, or
+// until it is dropped.
+fn Join($config Config, $rules Rules) Group {
+    const giving = channel<Event>(4)
+    const Channel { sender as events receiver as given } = giving
+    const Channel { sender receiver } = channel<order>(64)
+    const serving = spawn serveGroup($config, $rules, $receiver, $events)
+    Group {
+        Events = given
+        Member = Member { orders = sender }
+        Running = serving
+    }
+}
+
+// A partition that this member reads.
+struct holding {
+    next i64
+    // Tells since when it does.
+    round i64
+}
+
+// What a member knows about its group.
+struct seat {
+    member String
+    generation i64
+    round i64
+    held vec.Map<holding>
+    // Holds what it shared out, when that was its task.
+    counts Option<counts>
+}
+
+fn newSeat() seat {
+    seat {
+        member = ""
+        generation = -1
+        round = 0
+        held = vec.NewMap<holding>()
+        counts = .None
+    }
+}
+
+fn copyHolding(one holding) holding {
+    holding { next = one.next round = one.round }
+}
+
+methods seat {
+    // Starts anew, as the group has forgotten this member.
+    fn forget(&self) void {
+        self.member = ""
+        self.generation = -1
+        self.held.Clear()
+    }
+
+    // Tells whether an error means that others have the partitions now.
+    fn learn(&self, error Error) void {
+        const code = Code(error)
+        if code == 22 || code == 25 {
+            self.forget()
+        }
+    }
+}
+
+// Answers a task that wants the member to leave.
+struct farewell {
+    reply Sender<done>
+    fault Option<Error>
+}
+
+// Is in the group until the end. Whoever asked for that hears of it when
+// nothing is left of the member.
+task serveGroup(
+    $config Config,
+    $rules Rules,
+    $orders Receiver<order>,
+    $events Sender<Event>
+) void {
+    const client = Open(config.Copy())
+    const belonging = spawn belong(
+        $config,
+        client.Handle.book.clone(),
+        $rules,
+        $orders,
+        $events
+    )
+    const last = $belonging.wait()
+    const closing = $client.Close()
+    $closing.wait()
+    const word = last else {
+        return
+    }
+    const farewell { reply fault } = word
+    // The task may have gone in the meantime.
+    discard reply.send(done { fault = fault })
+}
+
+task belong(
+    $config Config,
+    $book Sender<note>,
+    $rules Rules,
+    $orders Receiver<order>,
+    $events Sender<Event>
+) Option<farewell> {
+    var state = newState($orders)
+    var failures = 0
+    while !state.person.isOver {
+        const entering = spawn sitDown(
+            config.Copy(),
+            book.clone(),
+            copyRules(rules),
+            $state
+        )
+        const entered = $entering.wait()
+        const sitting { state as next result } = entered
+        state = next
+        const place = result else error {
+            state.person.seat.learn(error)
+            failures += 1
+            const isUsual = isPassing(error) || isSettling(Code(error))
+            if !isUsual || failures % 40 == 0 {
+                const telling = events.send(.Trouble(error = error))
+                telling else {
+                    return .None
+                }
+            }
+            const resting = spawn restOrLeave($state, isUsual)
+            const rested = $resting.wait()
+            state = rested
+            continue
+        }
+        failures = 0
+        const staying = spawn stay(
+            config.Copy(),
+            book.clone(),
+            copyRules(rules),
+            $state,
+            $place,
+            events.clone()
+        )
+        const stayed = $staying.wait()
+        state = stayed
+    }
+    const state { person orders as rest } = state
+    const person { seat unsaved isOver farewell } = person
+    const giving = spawn giveUp($unsaved)
+    $giving.wait()
+    farewell
+}
+
+// What goes from one step of a member to the next.
+struct state {
+    person person
+    orders Receiver<order>
+}
+
+// How a member stands.
+struct person {
+    seat seat
+    // Holds what could not be committed because the group was shared out
+    // again.
+    unsaved Option<commitOrder>
+    // Tells that the member has left.
+    isOver bool
+    farewell Option<farewell>
+}
+
+fn newState($orders Receiver<order>) state {
+    const person = person {
+        seat = newSeat()
+        unsaved = .None
+        isOver = false
+        farewell = .None
+    }
+    state { person = person orders = orders }
+}
+
+task giveUp($unsaved Option<commitOrder>) void {
+    const one = unsaved else {
+        return
+    }
+    const telling = spawn refuseCommit($one)
+    $telling.wait()
+}
+
+// Tells whether a group is about to share its partitions out again.
+fn isSettling(code i64) bool {
+    code == 22 || code == 25 || code == 27
+}
+
+fn copyRules(rules Rules) Rules {
+    Rules {
+        Name = text.Copy(rules.Name)
+        Topics = copyNames(rules.Topics)
+        From = copyFrom(rules.From)
+        Silence = rules.Silence
+    }
+}
+
+// Waits before the next try.
+task restOrLeave($from state, isShort bool) state {
+    const state { person as before orders } = from
+    var person = before
+    const second u64 = 1000000000
+    const all = second / 4 if isShort else second * 5
+    while true {
+        var next Option<order> = .None
+        select {
+            const one = orders.receive(): {
+                next = .Some(one)
+            }
+            timeout all: {}
+            else error: {
+                person.isOver = true
+            }
+        }
+        const command = next else {
+            return state { person = person orders = orders }
+        }
+        var late Option<commitOrder> = .None
+        match command {
+            Commit(one): {
+                late = .Some(one)
+            }
+            Leave(reply): {
+                person.isOver = true
+                person.farewell = .Some(farewell {
+                    reply = reply
+                    fault = .None
+                })
+                return state { person = person orders = orders }
+            }
+        }
+        const giving = spawn giveUp($late)
+        $giving.wait()
+    }
+    state { person = person orders = orders }
+}
+
+// Tells a task that others have the partition now.
+task refuseCommit($one commitOrder) void {
+    const commitOrder { topic partition next round reply } = one
+    // The task may have gone in the meantime.
+    discard reply.send(done { fault = .Some(refused(22)) })
+}
+
+// A place in the group, with the partitions to read.
+struct placing {
+    line line
+    shares vec.Vec<share>
+}
+
+struct sitting {
+    state state
+    result Result<placing, Error>
+}
+
+// Joins the group and learns what to read, and from where on.
+task sitDown(
+    $config Config,
+    $book Sender<note>,
+    $rules Rules,
+    $from state
+) sitting {
+    const finding = spawn coordinatorOf(book.clone(), text.Copy(rules.Name))
+    const found = $finding.wait()
+    const address = found else error {
+        return sitting { state = from result = .Err(error) }
+    }
+    const line = openLine(config, address)
+    const seating = spawn sitAt(line.calls.clone(), $book, $rules, $from)
+    const seated = $seating.wait()
+    const settled { state shares } = seated
+    const mine = shares else error {
+        const closing = spawn closeLine($line)
+        $closing.wait()
+        return sitting { state = state result = .Err(error) }
+    }
+    sitting {
+        state = state
+        result = .Ok(placing { line = line shares = mine })
+    }
+}
+
+struct settled {
+    state state
+    shares Result<vec.Vec<share>, Error>
+}
+
+task sitAt(
+    $calls Sender<call>,
+    $book Sender<note>,
+    $rules Rules,
+    $from state
+) settled {
+    var state = from
+    const entering = spawn enterGroup(
+        calls.clone(),
+        copyRules(rules),
+        text.Copy(state.person.seat.member)
+    )
+    const entered = $entering.wait()
+    const met = entered else error {
+        return settled { state = state shares = .Err(error) }
+    }
+    state.person.seat.member = text.Copy(met.member)
+    state.person.seat.generation = met.generation
+    const sharing = spawn takeShare(
+        calls.clone(),
+        book.clone(),
+        text.Copy(rules.Name),
+        $met
+    )
+    const shared = $sharing.wait()
+    const portion = shared else error {
+        return settled { state = state shares = .Err(error) }
+    }
+    const portion { shares counts } = portion
+    state.person.seat.counts = counts
+    const placingAll = spawn startAll(
+        $calls,
+        $book,
+        $rules,
+        $shares,
+        copyHeld(state.person.seat.held)
+    )
+    const started = $placingAll.wait()
+    const ready = started else error {
+        return settled { state = state shares = .Err(error) }
+    }
+    state.person.seat.keep(ready)
+    const mine = state.person.seat.rounds(ready)
+    settled { state = state shares = .Ok(mine) }
+}
+
+// What a member has to read, and what it shared out, if it did.
+struct portion {
+    shares vec.Vec<share>
+    counts Option<counts>
+}
+
+// Shares the partitions out, if that is the task of this member, and gets its
+// own ones.
+task takeShare(
+    $calls Sender<call>,
+    $book Sender<note>,
+    $name String,
+    $met welcome
+) Result<portion, Error> {
+    const welcome { generation member way isLeader readings } = met
+    var shared Option<counts> = .None
+    var duties = vec.New<duty>()
+    if isLeader {
+        const counting = spawn countAll($book, topicsOf(readings))
+        const counted = $counting.wait()
+        const known = counted else error {
+            return .Err(error)
+        }
+        duties = shareOut(readings, known, way)
+        shared = .Some(known)
+    }
+    const syncing = spawn sync(
+        $calls,
+        $name,
+        generation,
+        $member,
+        syncBody(readings, duties)
+    )
+    const synced = $syncing.wait()
+    const shares = synced else error {
+        return .Err(error)
+    }
+    .Ok(portion { shares = shares counts = shared })
+}
+
+fn copyHeld(held vec.Map<holding>) vec.Map<holding> {
+    var out = vec.NewMap<holding>()
+    held.Each(fn(key String, one holding) void capture(&out) {
+        discard out.Set(text.Copy(key), $copyHolding(one))
+    })
+    out
+}
+
+methods seat {
+    // Notes which partitions it has now. Those that it had before stay as
+    // they are.
+    fn keep(&self, shares vec.Vec<share>) void {
+        self.round += 1
+        const round = self.round
+        const old = replace self.held with vec.NewMap<holding>()
+        shares.Each(fn(at usize, one share) void capture(
+                &self,
+                old,
+                round
+            ) {
+                const key = keyOf(one.topic, one.partition)
+                var since = round
+                discard old.Visit(key, fn(before holding) void capture(&since) {
+                        since = before.round
+                    })
+                const now = holding { next = one.next round = since }
+                discard self.held.Set(text.Copy(key), $now)
+            })
+    }
+}
+
+methods seat {
+    fn rounds(self, shares vec.Vec<share>) vec.Vec<share> {
+        var out = vec.New<share>()
+        const held = copyHeld(self.held)
+        shares.Each(fn(at usize, one share) void capture(&out, held) {
+            var next = one.copy()
+            next.round = roundIn(held, keyOf(one.topic, one.partition))
+            out.Push($next)
+        })
+        out
+    }
+}
+
+// Finds the broker that looks after a group.
+task coordinatorOf(
+    $book Sender<note>,
+    $name String
+) Result<String, Error> {
+    var question = asking(10, 1)
+    putText(&question.body, name)
+    question.body.Push(0)
+    const talking = spawn askAny($book, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    const size = from.signed(2)
+    const reason = nameOr(from.part(size))
+    discard from.unsigned(4)
+    const host = from.text()
+    const address = addressOf(host, from.unsigned(4))
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refusedFor(code, reason))
+    .Ok(address)
+}
+
+// What the group says to a new member.
+struct welcome {
+    generation i64
+    member String
+    way String
+    isLeader bool
+    // Holds all members, when this one is to share the partitions out.
+    readings vec.Vec<reading>
+}
+
+// Bounds how long a group waits for its members, in thousandths of a second.
+fn mostSettling() u64 {
+    60000
+}
+
+task enterGroup(
+    $calls Sender<call>,
+    $rules Rules,
+    $member String
+) Result<welcome, Error> {
+    var question = asking(11, 2)
+    const silence = octets.Unsigned(rules.Silence.Nanoseconds()) / 1000000
+    putText(&question.body, rules.Name)
+    question.body.PushBig(silence, 4)
+    question.body.PushBig(mostSettling(), 4)
+    putText(&question.body, member)
+    putText(&question.body, "consumer")
+    const wishes = wishesOf(rules.Topics)
+    putCount(&question.body, 2)
+    putText(&question.body, "range")
+    putBlob(&question.body, wishes)
+    putText(&question.body, "roundrobin")
+    putBlob(&question.body, wishes)
+    question.extra = mostSettling() * 1000000
+    const talking = spawn askLine($calls, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    readWelcome($data)
+}
+
+fn readWelcome($data octets.Octets) Result<welcome, Error> {
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    const generation = from.signed(4)
+    const way = from.text()
+    const leader = from.text()
+    const member = from.text()
+    var left = from.count()
+    var readings = vec.New<reading>()
+    while left > 0 && !from.isBad {
+        left -= 1
+        const name = from.text()
+        const wishes = dataOr(from.blob())
+        readings.Push(reading {
+            member = name
+            topics = readWishes($wishes)
+        })
+    }
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    .Ok(welcome {
+        generation = generation
+        isLeader = leader == member
+        member = member
+        way = way
+        readings = readings
+    })
+}
+
+// Counts the partitions of topics. One that is not there has none yet.
+task countAll(
+    $book Sender<note>,
+    $topics vec.Vec<String>
+) Result<counts, Error> {
+    var out = newCounts()
+    var at usize = 0
+    while at < topics.Len() {
+        const topic = topics.At(at, text.Copy) else {
+            break
+        }
+        at += 1
+        const finding = spawn placeOf(book.clone(), text.Copy(topic), true)
+        const found = $finding.wait()
+        var size u64 = 0
+        match found {
+            Ok(place): {
+                size = u64.From(place.leaders.Len())
+            }
+            Err(error): {
+                if Code(error) != 3 return .Err(error)
+            }
+        }
+        out.names.Push($topic)
+        out.sizes.Push(size)
+    }
+    .Ok(out)
+}
+
+fn syncBody(
+    readings vec.Vec<reading>,
+    duties vec.Vec<duty>
+) octets.Octets {
+    var out = octets.New()
+    putCount(&out, readings.Len())
+    readings.Each(fn(at usize, one reading) void capture(&out, duties) {
+        putText(&out, one.member)
+        putBlob(&out, dutiesOf(duties, one.member))
+    })
+    out
+}
+
+// Gives the shares of all members, or none, and gets those of this one.
+task sync(
+    $calls Sender<call>,
+    $name String,
+    generation i64,
+    $member String,
+    $shares octets.Octets
+) Result<vec.Vec<share>, Error> {
+    var question = asking(14, 1)
+    putText(&question.body, name)
+    putNumber(&question.body, generation, 4)
+    putText(&question.body, member)
+    question.body.Add(shares)
+    question.extra = mostSettling() * 1000000
+    const talking = spawn askLine($calls, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    const mine = dataOr(from.blob())
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    readDuties($mine)
+}
+
+// Finds out where to go on in each partition: where this member was, or else
+// where the group was, or else where the rules say.
+task startAll(
+    $calls Sender<call>,
+    $book Sender<note>,
+    $rules Rules,
+    $shares vec.Vec<share>,
+    $held vec.Map<holding>
+) Result<vec.Vec<share>, Error> {
+    var out = vec.New<share>()
+    if shares.IsEmpty() return .Ok(out)
+    var question = asking(9, 3)
+    putText(&question.body, rules.Name)
+    putCount(&question.body, shares.Len())
+    shares.Each(fn(at usize, one share) void capture(&question) {
+        putText(&question.body, one.topic)
+        putCount(&question.body, 1)
+        question.body.PushBig(one.partition, 4)
+    })
+    const talking = spawn askLine($calls, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    const committed = readOffsets($data) else error {
+        return .Err(error)
+    }
+    var at usize = 0
+    while at < shares.Len() {
+        const next = shares.At(at, copyShare) else {
+            break
+        }
+        at += 1
+        var one = next
+        const key = keyOf(one.topic, one.partition)
+        one.next = nextIn(held, key, committed)
+        if one.next < 0 {
+            const finding = spawn offsetOf(
+                book.clone(),
+                text.Copy(one.topic),
+                one.partition,
+                copyFrom(rules.From)
+            )
+            const found = $finding.wait()
+            const offset = found else error {
+                return .Err(error)
+            }
+            one.next = offset
+        }
+        out.Push($one)
+    }
+    .Ok(out)
+}
+
+fn nextIn(
+    held vec.Map<holding>,
+    key String,
+    committed vec.Map<holding>
+) i64 {
+    var out i64 = -1
+    if !held.Visit(key, fn(one holding) void capture(&out) {
+        out = one.next
+    }) {
+        discard committed.Visit(key, fn(one holding) void capture(&out) {
+            out = one.next
+        })
+    }
+    out
+}
+
+fn readOffsets($data octets.Octets) Result<vec.Map<holding>, Error> {
+    var out = vec.NewMap<holding>()
+    var from = read($data)
+    from.pause()
+    var fault i64 = 0
+    var topics = from.count()
+    while topics > 0 && !from.isBad {
+        topics -= 1
+        const topic = from.text()
+        var left = from.count()
+        while left > 0 && !from.isBad {
+            left -= 1
+            const partition = from.unsigned(4)
+            const next = from.signed(8)
+            const size = from.signed(2)
+            discard from.part(size)
+            const code = from.signed(2)
+            if code != 0 {
+                fault = code
+            }
+            const one = holding { next = next round = 0 }
+            discard out.Set(keyOf(topic, partition), $one)
+        }
+    }
+    const code = from.signed(2)
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    if fault != 0 return .Err(refused(fault))
+    .Ok(out)
+}

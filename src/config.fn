@@ -1,0 +1,105 @@
+package kafka
+
+import sasl
+import std.concurrent
+import std.text
+import std.time
+import tls
+import vec
+
+// Which brokers to use, and how.
+@concurrent.Transferable()
+struct Config {
+    // Holds brokers to start with, such as `localhost:9092`. The others are
+    // found through them.
+    Brokers vec.Vec<String>
+    // Holds the name that the brokers write into their logs.
+    Name String
+    // Holds the name and the password, or nothing.
+    Login Option<sasl.Identity>
+    // Holds the settings of TLS, when it is wanted. The name in them is
+    // replaced by that of each broker.
+    Secure Option<tls.Config>
+    // Holds how long connecting, and each answer, may take.
+    Timeout time.Duration
+    // Holds how records are packed before they are sent.
+    Packing Packing
+
+    // Adds a broker to start with.
+    fn AddBroker(&self, address String) void {
+        self.Brokers.Push(text.Copy(address))
+    }
+
+    // Returns the same settings once more.
+    fn Copy(self) Config {
+        Config {
+            Brokers = copyNames(self.Brokers)
+            Name = text.Copy(self.Name)
+            Login = copyLogin(self.Login)
+            Secure = copySecure(self.Secure)
+            Timeout = self.Timeout
+            Packing = copyPacking(self.Packing)
+        }
+    }
+}
+
+// Tells how records are packed.
+enum Packing {
+    // Not at all.
+    None
+    // With gzip, which old programs know.
+    Gzip
+    // With Snappy, which is fast and saves little.
+    Snappy
+    // With LZ4, which is fast too.
+    LZ4
+    // With Zstandard, which saves the most.
+    Zstd
+}
+
+fn copyPacking(packing Packing) Packing {
+    match packing {
+        None: .None
+        Gzip: .Gzip
+        Snappy: .Snappy
+        LZ4: .LZ4
+        Zstd: .Zstd
+    }
+}
+
+fn copyLogin(login Option<sasl.Identity>) Option<sasl.Identity> {
+    match login {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+fn copySecure(config Option<tls.Config>) Option<tls.Config> {
+    match config {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+fn copyNames(names vec.Vec<String>) vec.Vec<String> {
+    var out = vec.New<String>()
+    names.Each(fn(at usize, one String) void capture(&out) {
+        out.Push(text.Copy(one))
+    })
+    out
+}
+
+// Returns settings for one broker, such as `localhost:9092`, without a
+// password.
+fn At(address String) Config {
+    var out = Config {
+        Brokers = vec.New<String>()
+        Name = "foundation-kafka"
+        Login = .None
+        Secure = .None
+        Timeout = time.Seconds(30)
+        Packing = .None
+    }
+    out.AddBroker(address)
+    out
+}

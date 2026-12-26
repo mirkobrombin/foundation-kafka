@@ -1,0 +1,171 @@
+package kafka
+
+import fakeserver
+import octets
+import sasl
+import std.format
+import std.time
+import vec
+
+// Writes an answer as a broker sends it.
+fn sealedAnswer(number u64, body octets.Octets) octets.Octets {
+    var out = octets.New()
+    putCount(&out, body.Len() + 4)
+    out.PushBig(number, 4)
+    out.Add(body)
+    out
+}
+
+// Tells about one broker and the topics "one" and "two".
+fn news() octets.Octets {
+    var out = octets.New()
+    putNumber(&out, 0, 4)
+    putCount(&out, 2)
+    putNumber(&out, 7, 4)
+    putText(&out, "b1")
+    putNumber(&out, 9092, 4)
+    putNoText(&out)
+    putNumber(&out, 8, 4)
+    putText(&out, "::2")
+    putNumber(&out, 9093, 4)
+    putText(&out, "rack")
+    putText(&out, "cluster")
+    putNumber(&out, 8, 4)
+    putCount(&out, 2)
+    putNumber(&out, 0, 2)
+    putText(&out, "two")
+    out.Push(0)
+    putCount(&out, 2)
+    putPartition(&out, 1, 7)
+    putPartition(&out, 0, -1)
+    putNumber(&out, 0, 2)
+    putText(&out, "one")
+    out.Push(1)
+    putCount(&out, 1)
+    putPartition(&out, 0, 8)
+    out
+}
+
+fn putPartition(&out octets.Octets, index i64, leader i64) void {
+    putNumber(&out, 0, 2)
+    putNumber(&out, index, 4)
+    putNumber(&out, leader, 4)
+    putCount(&out, 2)
+    putNumber(&out, 7, 4)
+    putNumber(&out, 8, 4)
+    putCount(&out, 1)
+    putNumber(&out, 7, 4)
+}
+
+test "brokers and leaders are read" {
+    const cluster = readCluster($news()) else error {
+        panic(Reason(error))
+    }
+    expect(cluster.controller == "[::2]:9093")
+    const two = cluster.places.At(0, copyPlace) else {
+        panic("no topic")
+    }
+    expect(two.leader(0) == "" && two.leader(1) == "b1:9092")
+    expect(two.leader(2) == "")
+}
+
+fn start($script fakeserver.Script) fakeserver.Server {
+    const server = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    server
+}
+
+fn configFor(host String, port u64) Config {
+    var out = At(host + ":" + format.U64(port))
+    out.Timeout = time.Seconds(5)
+    out
+}
+
+test "topics are listed" {
+    var script = fakeserver.NewScript()
+    var question = asking(3, 4)
+    putNumber(&question.body, -1, 4)
+    question.body.Push(0)
+    script.Expect(frame(question, 1, "foundation-kafka"))
+    script.Send(sealedAnswer(1, news()))
+    const fakeserver.Server { Host Port Done } = start($script)
+    const client = Open(configFor(Host, Port))
+    const listing = client.Handle.Topics()
+    const listed = $listing.wait()
+    const topics = listed else error {
+        panic(Reason(error))
+    }
+    var out = ""
+    topics.Each(fn(at usize, one Topic) void capture(&out) {
+        out += one.Name + format.U64(one.Partitions)
+    })
+    expect(out == "one1two2")
+    const closing = $client.Close()
+    $closing.wait()
+    const fault = $Done.wait()
+    expect(fault == "")
+}
+
+test "answers out of order are refused" {
+    var script = fakeserver.NewScript()
+    var question = asking(3, 4)
+    putNumber(&question.body, -1, 4)
+    question.body.Push(0)
+    script.Expect(frame(question, 1, "foundation-kafka"))
+    script.Send(sealedAnswer(2, news()))
+    const fakeserver.Server { Host Port Done } = start($script)
+    const client = Open(configFor(Host, Port))
+    const listing = client.Handle.Topics()
+    const listed = $listing.wait()
+    match listed {
+        Ok(topics): panic("took a wrong answer")
+        // The settings hold no other broker, so this one is asked again.
+        Err(error): {}
+    }
+    const fault = $Done.wait()
+    expect(fault == "")
+}
+
+test "a broker without a safe way to log in is refused" {
+    var script = fakeserver.NewScript()
+    var question = asking(17, 1)
+    putText(&question.body, "SCRAM-SHA-512")
+    script.Expect(frame(question, 1, "foundation-kafka"))
+    var answer = octets.New()
+    putNumber(&answer, 33, 2)
+    putCount(&answer, 1)
+    putText(&answer, "PLAIN")
+    script.Send(sealedAnswer(1, answer))
+    const fakeserver.Server { Host Port Done } = start($script)
+    var config = configFor(Host, Port)
+    config.Login = .Some(sasl.WithPassword("ann", "secret"))
+    const entering = spawn enter(config.Copy(), Host + ":" + format.U64(Port))
+    const entered = $entering.wait()
+    match entered {
+        Ok(line): panic("sent the password in the clear")
+        Err(error): {
+            expect(Reason(error) != "")
+        }
+    }
+    const fault = $Done.wait()
+    expect(fault == "")
+}
+
+test "records without a partition keep to their key" {
+    const one = Text("t", "abc", "x")
+    expect(choose(one, 7, 5) == choose(one, 7, 6))
+    const other = Text("t", "", "x")
+    expect(choose(other, 7, 5) == 5)
+    var fixed = Text("t", "abc", "x")
+    fixed.Partition = .Some(3)
+    expect(choose(fixed, 7, 5) == 3)
+}
+
+test "records are piled by partition" {
+    var heaps = vec.New<heap>()
+    pile(&heaps, $Text("t", "a", "1"), 0, 0)
+    pile(&heaps, $Text("t", "b", "2"), 1, 1)
+    pile(&heaps, $Text("t", "a", "3"), 0, 2)
+    expect(heaps.Len() == 2 && weightAt(heaps, 0) > weightAt(heaps, 1))
+}

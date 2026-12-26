@@ -1,0 +1,275 @@
+package kafka
+
+import octets
+import std.format
+import std.text
+import vec
+
+// A member of a group, and the topics that it reads.
+struct reading {
+    member String
+    topics vec.Vec<String>
+}
+
+// A partition that somebody reads.
+struct duty {
+    member String
+    topic String
+    partition u64
+}
+
+// Writes the topics of a member as all clients do.
+fn wishesOf(topics vec.Vec<String>) octets.Octets {
+    var out = octets.New()
+    putNumber(&out, 0, 2)
+    putNames(&out, topics)
+    putNumber(&out, -1, 4)
+    out
+}
+
+fn readWishes($data octets.Octets) vec.Vec<String> {
+    var from = read($data)
+    // Later versions only add more at the end.
+    discard from.unsigned(2)
+    var out = vec.New<String>()
+    var left = from.count()
+    while left > 0 && !from.isBad {
+        left -= 1
+        out.Push(from.text())
+    }
+    out
+}
+
+// Writes what one member has to read.
+fn dutiesOf(duties vec.Vec<duty>, member String) octets.Octets {
+    var topics = vec.New<String>()
+    duties.Each(fn(at usize, one duty) void capture(&topics, member) {
+        if text.Compare(one.member, member) != 0 return
+        if !hasName(topics, one.topic) {
+            topics.Push(text.Copy(one.topic))
+        }
+    })
+    var out = octets.New()
+    putNumber(&out, 0, 2)
+    putCount(&out, topics.Len())
+    topics.Each(fn(at usize, topic String) void capture(
+            &out,
+            duties,
+            member
+        ) {
+            var list = octets.New()
+            duties.Each(fn(at usize, one duty) void capture(
+                    &list,
+                    topic,
+                    member
+                ) {
+                    if text.Compare(one.member, member) != 0 return
+                    if text.Compare(one.topic, topic) == 0 {
+                        list.PushBig(one.partition, 4)
+                    }
+                })
+            putText(&out, topic)
+            putCount(&out, list.Len() / 4)
+            out.Add(list)
+        })
+    putNumber(&out, -1, 4)
+    out
+}
+
+fn hasName(names vec.Vec<String>, name String) bool {
+    var out = false
+    names.Each(fn(at usize, one String) void capture(&out, name) {
+        if text.Compare(one, name) == 0 {
+            out = true
+        }
+    })
+    out
+}
+
+// Reads what a member has to read. Without an answer it is nothing.
+fn readDuties($data octets.Octets) Result<vec.Vec<share>, Error> {
+    var out = vec.New<share>()
+    if data.IsEmpty() return .Ok(out)
+    var from = read($data)
+    discard from.unsigned(2)
+    var topics = from.count()
+    while topics > 0 && !from.isBad {
+        topics -= 1
+        const topic = from.text()
+        var left = from.count()
+        while left > 0 && !from.isBad {
+            left -= 1
+            const partition = from.unsigned(4)
+            out.Push(share {
+                topic = text.Copy(topic)
+                partition = partition
+                next = 0
+                round = 0
+            })
+        }
+    }
+    if from.isBad return .Err(damaged())
+    .Ok(out)
+}
+
+// How many partitions the topics have.
+struct counts {
+    names vec.Vec<String>
+    sizes vec.Words
+
+    fn total(self) u64 {
+        var out u64 = 0
+        var at usize = 0
+        while at < self.sizes.Len() {
+            out += self.sizes.At(at)
+            at += 1
+        }
+        out
+    }
+
+    fn isSame(self, other counts) bool {
+        if self.sizes.Len() != other.sizes.Len() return false
+        var at usize = 0
+        while at < self.sizes.Len() {
+            if self.sizes.At(at) != other.sizes.At(at) return false
+            at += 1
+        }
+        true
+    }
+}
+
+fn newCounts() counts {
+    counts { names = vec.New<String>() sizes = vec.NewWords() }
+}
+
+// Returns all topics that somebody reads, each one once.
+fn topicsOf(readings vec.Vec<reading>) vec.Vec<String> {
+    var out = vec.New<String>()
+    readings.Each(fn(at usize, one reading) void capture(&out) {
+        one.topics.Each(fn(at usize, topic String) void capture(&out) {
+                if !hasName(out, topic) {
+                    out.Push(text.Copy(topic))
+                }
+            })
+    })
+    out.Sort(text.Compare)
+    out
+}
+
+// Shares the partitions out. All clients must do it alike, as any of them may
+// be asked to.
+fn shareOut(
+    readings vec.Vec<reading>,
+    counts counts,
+    way String
+) vec.Vec<duty> {
+    var out = vec.New<duty>()
+    if way == "range" {
+        counts.names.Each(fn(at usize, topic String) void capture(
+                &out,
+                readings,
+                counts
+            ) {
+                addRange(&out, readersOf(readings, topic), topic,
+                    counts.sizes.At(at))
+            })
+        return out
+    }
+    var turn usize = 0
+    counts.names.Each(fn(at usize, topic String) void capture(
+            &out,
+            &turn,
+            readings,
+            counts
+        ) {
+            const size = counts.sizes.At(at)
+            addTurns(&out, &turn, readings, topic, size)
+        })
+    out
+}
+
+// Returns the members that read a topic, in order.
+fn readersOf(readings vec.Vec<reading>, topic String) vec.Vec<String> {
+    var out = vec.New<String>()
+    readings.Each(fn(at usize, one reading) void capture(&out, topic) {
+        if hasName(one.topics, topic) {
+            out.Push(text.Copy(one.member))
+        }
+    })
+    out.Sort(text.Compare)
+    out
+}
+
+// Gives each member partitions that follow each other. The first ones get one
+// more when it does not come out even.
+fn addRange(
+    &out vec.Vec<duty>,
+    members vec.Vec<String>,
+    topic String,
+    size u64
+) void {
+    const many = u64.From(members.Len())
+    if many == 0 {
+        return
+    }
+    const each = size / many
+    const more = size % many
+    members.Each(fn(at usize, member String) void capture(
+            &out,
+            topic,
+            each,
+            more
+        ) {
+            const index = u64.From(at)
+            const before = index if index < more else more
+            var partition = index * each + before
+            const extra u64 = 1 if index < more else 0
+            const end = partition + each + extra
+            while partition < end {
+                out.Push(duty {
+                    member = text.Copy(member)
+                    topic = text.Copy(topic)
+                    partition = partition
+                })
+                partition += 1
+            }
+        })
+}
+
+// Gives the partitions to one member after the other.
+fn addTurns(
+    &out vec.Vec<duty>,
+    &turn usize,
+    readings vec.Vec<reading>,
+    topic String,
+    size u64
+) void {
+    var all = vec.New<String>()
+    readings.Each(fn(at usize, one reading) void capture(&all) {
+        all.Push(text.Copy(one.member))
+    })
+    all.Sort(text.Compare)
+    const readers = readersOf(readings, topic)
+    if readers.IsEmpty() {
+        return
+    }
+    var partition u64 = 0
+    while partition < size {
+        const member = all.At(turn % all.Len(), text.Copy) else {
+            return
+        }
+        turn += 1
+        if hasName(readers, member) {
+            out.Push(duty {
+                member = member
+                topic = text.Copy(topic)
+                partition = partition
+            })
+            partition += 1
+        }
+    }
+}
+
+fn keyOf(topic String, partition u64) String {
+    format.U64(partition) + " " + topic
+}

@@ -1,0 +1,202 @@
+package kafka
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// A name and a value that go with a record.
+@concurrent.Transferable()
+struct Header {
+    // Holds the name.
+    Name String
+    // Holds the value.
+    Value octets.Octets
+
+    // Returns another one with the same contents.
+    fn Copy(self) Header {
+        Header { Name = text.Copy(self.Name) Value = self.Value.Copy() }
+    }
+}
+
+// A record to send.
+@concurrent.Transferable()
+struct Message {
+    // Holds the topic.
+    Topic String
+    // Holds the partition, or nothing to choose it by the key. Records with
+    // the same key go to the same one, and there they keep their order.
+    Partition Option<u64>
+    // Holds the key, or nothing.
+    Key Option<octets.Octets>
+    // Holds the value. A record with a key and without a value removes what
+    // the key had in topics that keep only the last ones.
+    Value Option<octets.Octets>
+    // Holds names and values that go with it.
+    Headers vec.Vec<Header>
+    // Holds the time in thousandths of a second since 1970, or zero for now.
+    Time i64
+
+    // Adds a name and a value.
+    fn AddHeader(&self, name String, value String) void {
+        self.Headers.Push(Header {
+            Name = text.Copy(name)
+            Value = octets.FromText(value)
+        })
+    }
+
+    // Returns another one with the same contents.
+    fn Copy(self) Message {
+        Message {
+            Topic = text.Copy(self.Topic)
+            Partition = copyNumber(self.Partition)
+            Key = copyData(self.Key)
+            Value = copyData(self.Value)
+            Headers = copyHeaders(self.Headers)
+            Time = self.Time
+        }
+    }
+
+    // Counts about how many bytes it takes.
+    fn weight(self) usize {
+        var out = sizeOr(self.Key) + sizeOr(self.Value) + 32
+        self.Headers.Each(fn(at usize, one Header) void capture(&out) {
+            out += one.Value.Len() + usize.From(text.ByteLen(one.Name)) + 8
+        })
+        out
+    }
+}
+
+// Makes a record out of texts. An empty key is none.
+fn Text(topic String, key String, value String) Message {
+    var out = Data(topic, octets.FromText(key), octets.FromText(value))
+    if key == "" {
+        out.Key = .None
+    }
+    out
+}
+
+// Makes a record out of bytes.
+fn Data(
+    topic String,
+    key octets.Octets,
+    value octets.Octets
+) Message {
+    Message {
+        Topic = text.Copy(topic)
+        Partition = .None
+        Key = .Some(key.Copy())
+        Value = .Some(value.Copy())
+        Headers = vec.New<Header>()
+        Time = 0
+    }
+}
+
+// A record that a topic holds.
+@concurrent.Transferable()
+struct Record {
+    // Holds the topic.
+    Topic String
+    // Holds the partition.
+    Partition u64
+    // Holds the place in the partition. Later records have higher ones, but
+    // some may be left out.
+    Offset i64
+    // Holds the time in thousandths of a second since 1970.
+    Time i64
+    // Holds the key, or nothing.
+    Key Option<octets.Octets>
+    // Holds the value, or nothing.
+    Value Option<octets.Octets>
+    // Holds names and values that came with it.
+    Headers vec.Vec<Header>
+
+    // Returns the value as text, or nothing when it is none.
+    fn Text(self) Option<String> {
+        textOf(self.Value)
+    }
+
+    // Returns the key as text, or nothing when it is none.
+    fn KeyText(self) Option<String> {
+        textOf(self.Key)
+    }
+
+    // Returns the first header with a name.
+    fn Header(self, name String) Option<octets.Octets> {
+        var out Option<octets.Octets> = .None
+        self.Headers.Each(fn(at usize, one Header) void capture(
+                &out,
+                name
+            ) {
+                if out.IsNone() && text.Compare(one.Name, name) == 0 {
+                    out = .Some(one.Value.Copy())
+                }
+            })
+        out
+    }
+
+    // Returns another one with the same contents.
+    fn Copy(self) Record {
+        Record {
+            Topic = text.Copy(self.Topic)
+            Partition = self.Partition
+            Offset = self.Offset
+            Time = self.Time
+            Key = copyData(self.Key)
+            Value = copyData(self.Value)
+            Headers = copyHeaders(self.Headers)
+        }
+    }
+}
+
+fn textOf(data Option<octets.Octets>) Option<String> {
+    match data {
+        Some(held): held.Text()
+        None: .None
+    }
+}
+
+fn copyNumber(value Option<u64>) Option<u64> {
+    match value {
+        Some(held): .Some(held)
+        None: .None
+    }
+}
+
+fn copyData(value Option<octets.Octets>) Option<octets.Octets> {
+    match value {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+fn copyHeaders(headers vec.Vec<Header>) vec.Vec<Header> {
+    var out = vec.New<Header>()
+    headers.Each(fn(at usize, one Header) void capture(&out) {
+        out.Push(one.Copy())
+    })
+    out
+}
+
+fn sizeOr(value Option<octets.Octets>) usize {
+    match value {
+        Some(held): held.Len()
+        None: 0
+    }
+}
+
+// Returns the time in thousandths of a second since 1970. UUIDs of version 7
+// carry it.
+fn now() i64 {
+    const words = UUID.NewV7().String()
+    const first = text.Slice(words, 0, 8) else {
+        return 0
+    }
+    const second = text.Slice(words, 9, 13) else {
+        return 0
+    }
+    const data = octets.FromHex(first + second) else {
+        return 0
+    }
+    octets.Signed(data.Big(0, 6))
+}

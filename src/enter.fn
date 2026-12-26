@@ -1,0 +1,224 @@
+package kafka
+
+import octets
+import sasl
+import std.text
+import stream
+import vec
+
+// A stream, and what the broker has answered.
+struct asked {
+    line own stream.Stream
+    data octets.Octets
+}
+
+// Connects to a broker, and says who the client is.
+task enter(
+    $config Config,
+    $address String
+) Result<own stream.Stream, Error> {
+    const login = copyLogin(config.Login)
+    const identity = login else {
+        const plain = spawn dial(config.Copy(), text.Copy(address))
+        const opened = $plain.wait()
+        return opened
+    }
+    const dialing = spawn dial(config.Copy(), text.Copy(address))
+    const dialed = $dialing.wait()
+    const start = dialed else error {
+        return .Err(error)
+    }
+    const guess = "SCRAM-SHA-512" if identity.Token == "" else "OAUTHBEARER"
+    const offering = spawn offer($start, text.Copy(guess), config.Copy())
+    const offered = $offering.wait()
+    const met = offered else error {
+        return .Err(error)
+    }
+    const offer { line names isTaken } = met
+    const seat = sasl.Line {
+        IsSecure = config.Secure.IsSome()
+        Certificate = octets.New()
+    }
+    const chosen = sasl.Choose(names, identity, seat) else reason {
+        return .Err(.Unusable(reason = reason))
+    }
+    if isTaken && chosen.Name == guess {
+        const proving = spawn prove($line, $chosen, config.Copy())
+        const proven = $proving.wait()
+        return proven
+    }
+    // A broker hangs up after a way that it does not know.
+    const again = spawn enterBy($config, $address, $chosen)
+    const done = $again.wait()
+    done
+}
+
+// What a broker says about a way to log in.
+struct offer {
+    line own stream.Stream
+    names vec.Vec<String>
+    isTaken bool
+}
+
+task enterBy(
+    $config Config,
+    $address String,
+    $login sasl.Login
+) Result<own stream.Stream, Error> {
+    const dialing = spawn dial(config.Copy(), $address)
+    const dialed = $dialing.wait()
+    const start = dialed else error {
+        return .Err(error)
+    }
+    const offering = spawn offer($start, text.Copy(login.Name), config.Copy())
+    const offered = $offering.wait()
+    const met = offered else error {
+        return .Err(error)
+    }
+    const offer { line names isTaken } = met
+    if !isTaken return .Err(refused(33))
+    const proving = spawn prove($line, $login, $config)
+    const proven = $proving.wait()
+    proven
+}
+
+task dial(
+    $config Config,
+    $address String
+) Result<own stream.Stream, Error> {
+    const found = targetOf(config, address)
+    const target = found else {
+        return .Err(.Unusable(reason = "a broker has a wrong address"))
+    }
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    match dialed {
+        Ok(line): .Ok(line)
+        Err(reason): .Err(.Network(reason = reason))
+    }
+}
+
+// Names a way to log in, and hears whether the broker knows it.
+task offer(
+    $line own stream.Stream,
+    $way String,
+    $config Config
+) Result<offer, Error> {
+    var question = asking(17, 1)
+    putText(&question.body, way)
+    const talking = spawn askFirst($line, $question, $config)
+    const talked = $talking.wait()
+    const met = talked else error {
+        return .Err(error)
+    }
+    const asked { line as next data } = met
+    var from = read($data)
+    const code = from.signed(2)
+    var left = from.count()
+    var names = vec.New<String>()
+    while left > 0 && !from.isBad {
+        left -= 1
+        names.Push(from.text())
+    }
+    if from.isBad return .Err(damaged())
+    if code != 0 && code != 33 return .Err(refused(code))
+    .Ok(offer { line = next names = names isTaken = code == 0 })
+}
+
+// Goes through the steps of a login.
+task prove(
+    $line own stream.Stream,
+    $from sasl.Login,
+    $config Config
+) Result<own stream.Stream, Error> {
+    var login = from
+    var current = line
+    var words = wordsOr(login.Start())
+    var isDone = false
+    while !isDone {
+        var question = asking(36, 0)
+        putBlob(&question.body, words)
+        const talking = spawn askFirst($current, $question, config.Copy())
+        const talked = $talking.wait()
+        const met = talked else error {
+            return .Err(error)
+        }
+        const asked { line as next data } = met
+        current = next
+        const challenge = challengeOf($data) else error {
+            return .Err(error)
+        }
+        if challenge.IsEmpty() {
+            isDone = true
+            continue
+        }
+        const reply = login.Answer(challenge) else reason {
+            return .Err(.Unusable(reason = reason))
+        }
+        words = reply
+        // After the last words of SCRAM the broker waits for a request.
+        isDone = words.IsEmpty()
+    }
+    login.Finish() else reason {
+        return .Err(.Unusable(reason = reason))
+    }
+    .Ok(current)
+}
+
+fn wordsOr($words Option<octets.Octets>) octets.Octets {
+    const out = words else {
+        return octets.New()
+    }
+    out
+}
+
+fn challengeOf($data octets.Octets) Result<octets.Octets, Error> {
+    var from = read($data)
+    const code = from.signed(2)
+    const size = from.signed(2)
+    const words = nameOr(from.part(size))
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refusedFor(code, words))
+    const out = from.blob()
+    .Ok(dataOr(out))
+}
+
+// Asks before there are other tasks.
+task askFirst(
+    $line own stream.Stream,
+    $question question,
+    $config Config
+) Result<asked, Error> {
+    const writing = line.Write($frame(question, 1, config.Name))
+    const written = $writing.wait()
+    const sent = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var current = sent
+    while true {
+        const taken = takeAnswer(&current) else error {
+            return .Err(error)
+        }
+        match taken {
+            Some(data): {
+                if data.Big(0, 4) != 1 {
+                    return .Err(.Protocol(
+                            reason = "an answer is out of order"
+                        ))
+                }
+                return .Ok(asked {
+                    line = current
+                    data = data.Part(4, data.Len())
+                })
+            }
+            None: {}
+        }
+        const reading = current.More()
+        const got = $reading.wait()
+        const next = got else reason {
+            return .Err(.Network(reason = reason))
+        }
+        current = next
+    }
+    .Err(.Gone)
+}

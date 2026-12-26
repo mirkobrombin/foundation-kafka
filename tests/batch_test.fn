@@ -1,0 +1,183 @@
+package kafka
+
+import octets
+import std.format
+import std.text
+import vec
+
+fn hashOf(value String) i64 {
+    const hash = murmur(octets.FromText(value))
+    if hash > 2147483647 return octets.Signed(hash) - 4294967296
+    octets.Signed(hash)
+}
+
+test "keys are hashed as the Java client does" {
+    // These are in the tests of Kafka.
+    expect(hashOf("21") == -973932308)
+    expect(hashOf("foobar") == -790332482)
+    expect(hashOf("a-little-bit-long-string") == -985981536)
+    expect(hashOf("a-little-bit-longer-string") == -1486304829)
+    expect(hashOf("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8") ==
+        -58897971)
+    expect(hashOf("abc") == 479470107)
+}
+
+fn sample(at i64) Message {
+    var out = Text("things", "key", "value " + format.I64(at))
+    out.Time = 1000 + at
+    if at % 2 == 0 {
+        out.Key = .None
+        out.AddHeader("way", "north")
+    }
+    out
+}
+
+fn sheetOf(count i64) sheet {
+    var out = newSheet()
+    var at i64 = 0
+    while at < count {
+        out.add(sample(at), 5)
+        at += 1
+    }
+    out
+}
+
+fn sealed(sheet sheet, packing Packing, from producer) octets.Octets {
+    const body = pack(sheet.body, packing) else error {
+        panic(Reason(error))
+    }
+    sheet.seal(body, codeOf(packing), from)
+}
+
+fn readAll(data octets.Octets, from i64) found {
+    readWithout(data, from, vec.New<drop>())
+}
+
+fn readWithout(
+    data octets.Octets,
+    from i64,
+    $dropped vec.Vec<drop>
+) found {
+    const origin = origin { topic = "things" partition = 3 from = from }
+    const out = readBatches(data, origin, $dropped) else error {
+        panic(Reason(error))
+    }
+    out
+}
+
+fn checkRecords(records vec.Vec<Record>, first i64) void {
+    records.Each(fn(at usize, one Record) void capture(first) {
+        const number = first + octets.Signed(u64.From(at))
+        expect(one.Offset == number)
+        expect(one.Time == 1000 + number)
+        expect(one.Partition == 3)
+        const words = one.Text() else {
+            panic("no text")
+        }
+        expect(words == "value " + format.I64(number))
+        expect(one.KeyText().IsNone() == (number % 2 == 0))
+        const way = one.Header("way")
+        expect(way.IsSome() == (number % 2 == 0))
+    })
+}
+
+fn checkPacking($packing Packing) void {
+    const data = sealed(sheetOf(100), packing, nobody())
+    const all = readAll(data, 0)
+    expect(all.records.Len() == 100)
+    expect(all.next == 100)
+    checkRecords(all.records, 0)
+    // A reader may start within a batch.
+    const some = readAll(data, 40)
+    expect(some.records.Len() == 60)
+    checkRecords(some.records, 40)
+}
+
+test "batches are read as they were written" {
+    checkPacking(.None)
+    checkPacking(.Gzip)
+    checkPacking(.Snappy)
+    checkPacking(.LZ4)
+    checkPacking(.Zstd)
+}
+
+test "a batch that is cut off waits" {
+    var data = sealed(sheetOf(3), .None, nobody())
+    const whole = data.Copy()
+    data.Add(whole.Part(0, whole.Len() - 1))
+    const all = readAll(data, 0)
+    expect(all.records.Len() == 3)
+}
+
+test "damage is found" {
+    const data = sealed(sheetOf(3), .None, nobody())
+    var at usize = 12
+    while at < data.Len() {
+        var other = data.Copy()
+        other.Set(at, other.At(at) ^ 1)
+        const origin = origin { topic = "things" partition = 3 from = 0 }
+        const result = readBatches(other, origin, vec.New<drop>())
+        match result {
+            // The epoch of the leader is outside the checksum.
+            Ok(found): expect(at < 16)
+            Err(error): expect(at >= 16)
+        }
+        at += 1
+    }
+}
+
+// Writes marks as Kafka does for transactions.
+fn marked(marks u64, base i64, id i64, count i64) octets.Octets {
+    const sheet = sheetOf(count)
+    const from = producer { id = id epoch = 0 sequence = 0 }
+    var data = sheet.seal(sheet.body, octets.Signed(marks), from)
+    data.SetBig(0, octets.Unsigned(base), 8)
+    data
+}
+
+test "transactions that were given up are left out" {
+    var data = marked(16, 0, 7, 2)
+    data.Add(marked(16, 2, 8, 2))
+    data.Add(marked(48, 4, 7, 1))
+    data.Add(marked(48, 5, 8, 1))
+    data.Add(marked(16, 6, 7, 2))
+    data.Add(marked(0, 8, -1, 1))
+    data.Add(marked(48, 9, 7, 1))
+    var dropped = vec.New<drop>()
+    dropped.Push(drop { producer = 7 first = 0 isOver = false })
+    const got = readWithout(data, 0, $dropped)
+    expect(got.next == 10)
+    var offsets = ""
+    got.records.Each(fn(at usize, one Record) void capture(&offsets) {
+        offsets += format.I64(one.Offset) + " "
+    })
+    expect(offsets == "2 3 6 7 8 ")
+}
+
+test "small numbers are packed" {
+    const none i64 = 0
+    const most i64 = 9223372036854775807
+    for value in [none, -1, 1, 63, -64, 64, 300, -most, most, -most - 1] {
+        var data = octets.New()
+        putPacked(&data, value)
+        var from = read($data)
+        expect(from.packed() == value)
+        expect(!from.isBad && from.left() == 0)
+    }
+    var data = octets.New()
+    putPacked(&data, -1)
+    expect(data.Hex() == "01")
+}
+
+test "addresses are read" {
+    const config = At("localhost:9092")
+    for address in ["", "a", ":1", "a:", "a:0", "a:70000", "a:1x"] {
+        expect(targetOf(config, address).IsNone())
+    }
+    const found = targetOf(config, "[::1]:9092") else {
+        panic("no target")
+    }
+    expect(found.Host == "::1" && found.Port == 9092)
+    expect(addressOf("::1", 9092) == "[::1]:9092")
+    expect(text.Compare(addressOf("a", 1), "a:1") == 0)
+}

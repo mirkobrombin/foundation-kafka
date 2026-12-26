@@ -1,0 +1,122 @@
+package kafka
+
+import octets
+import std.format
+import std.text
+import vec
+
+fn readingOf(member String, topics vec.Vec<String>) reading {
+    reading { member = text.Copy(member) topics = copyNames(topics) }
+}
+
+fn namesOf(first String, second String) vec.Vec<String> {
+    var out = vec.New<String>()
+    out.Push(text.Copy(first))
+    if second != "" {
+        out.Push(text.Copy(second))
+    }
+    out
+}
+
+fn countsOf(first u64, second u64) counts {
+    var out = newCounts()
+    out.names.Push("a")
+    out.sizes.Push(first)
+    out.names.Push("b")
+    out.sizes.Push(second)
+    out
+}
+
+fn dutyText(duties vec.Vec<duty>) String {
+    var out = ""
+    duties.Each(fn(at usize, one duty) void capture(&out) {
+        out += one.member + one.topic + format.U64(one.partition) + " "
+    })
+    out
+}
+
+test "partitions are shared out in ranges" {
+    var readings = vec.New<reading>()
+    readings.Push(readingOf("2", namesOf("a", "b")))
+    readings.Push(readingOf("1", namesOf("a", "")))
+    const duties = shareOut(readings, countsOf(5, 2), "range")
+    expect(dutyText(duties) == "1a0 1a1 1a2 2a3 2a4 2b0 2b1 ")
+    const none = shareOut(readings, countsOf(0, 0), "range")
+    expect(none.IsEmpty())
+}
+
+test "partitions are shared out in turns" {
+    var readings = vec.New<reading>()
+    readings.Push(readingOf("2", namesOf("a", "b")))
+    readings.Push(readingOf("1", namesOf("a", "")))
+    const duties = shareOut(readings, countsOf(3, 2), "roundrobin")
+    expect(dutyText(duties) == "1a0 2a1 1a2 2b0 2b1 ")
+}
+
+test "shares are read as they were written" {
+    var readings = vec.New<reading>()
+    readings.Push(readingOf("m", namesOf("a", "b")))
+    readings.Push(readingOf("n", namesOf("a", "b")))
+    const duties = shareOut(readings, countsOf(4, 1), "range")
+    const mine = readDuties($dutiesOf(duties, "m")) else error {
+        panic(Reason(error))
+    }
+    var out = ""
+    mine.Each(fn(at usize, one share) void capture(&out) {
+        out += one.topic + format.U64(one.partition) + " "
+    })
+    expect(out == "a0 a1 b0 ")
+    const nothing = readDuties($octets.New()) else error {
+        panic(Reason(error))
+    }
+    expect(nothing.IsEmpty())
+}
+
+test "wishes are read as they were written" {
+    const topics = readWishes($wishesOf(namesOf("a", "b")))
+    expect(topics.Len() == 2 && hasName(topics, "a") && hasName(topics, "b"))
+    expect(wishesOf(namesOf("a", "")).Hex() ==
+        "000000000001000161ffffffff")
+}
+
+test "a member keeps its place when it stays" {
+    var seat = newSeat()
+    var shares = vec.New<share>()
+    shares.Push(share { topic = "a" partition = 1 next = 5 round = 0 })
+    seat.keep(shares)
+    shares.Push(share { topic = "a" partition = 2 next = 7 round = 0 })
+    seat.keep(shares)
+    expect(roundIn(seat.held, keyOf("a", 1)) == 1)
+    expect(roundIn(seat.held, keyOf("a", 2)) == 2)
+    seat.advance(mark { topic = "a" partition = 1 next = 9 })
+    expect(nextIn(seat.held, keyOf("a", 1), vec.NewMap<holding>()) == 9)
+    // The group has moved on without this member.
+    seat.learn(refused(22))
+    expect(roundIn(seat.held, keyOf("a", 1)) == -1)
+}
+
+test "answers that end too early are refused" {
+    var whole = octets.New()
+    putNumber(&whole, 0, 4)
+    putNumber(&whole, 0, 2)
+    putNumber(&whole, 3, 4)
+    putText(&whole, "range")
+    putText(&whole, "me")
+    putText(&whole, "me")
+    putCount(&whole, 1)
+    putText(&whole, "me")
+    putBlob(&whole, wishesOf(namesOf("a", "")))
+    const good = readWelcome($whole.Copy()) else error {
+        panic(Reason(error))
+    }
+    expect(good.isLeader && good.generation == 3)
+    var at usize = 0
+    while at < whole.Len() {
+        const result = readWelcome($whole.Part(0, at))
+        match result {
+            Ok(welcome): panic("read half an answer")
+            Err(error): {}
+        }
+        at += 1
+    }
+}

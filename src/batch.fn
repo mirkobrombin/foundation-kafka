@@ -1,0 +1,390 @@
+package kafka
+
+import crc
+import flate
+import lz4
+import octets
+import snappy
+import std.concurrent
+import std.text
+import vec
+import zstd
+
+// Who sends records, so that a broker knows those that it has already.
+@concurrent.Transferable()
+struct producer {
+    id i64
+    epoch i64
+    // Counts the records that it has sent, or -1 when nobody counts.
+    sequence i64
+}
+
+fn nobody() producer {
+    producer { id = -1 epoch = -1 sequence = -1 }
+}
+
+// Records that are to be sent as one batch.
+struct sheet {
+    body octets.Octets
+    count i64
+    first i64
+    latest i64
+
+    // Adds a record. One without a time gets the one given.
+    fn add(&self, one Message, clock i64) void {
+        const moment = clock if one.Time == 0 else one.Time
+        if self.count == 0 {
+            self.first = moment
+            self.latest = moment
+        }
+        if moment > self.latest {
+            self.latest = moment
+        }
+        const at = self.count
+        const passed = moment - self.first
+        putRecord(&self.body, one, at, passed)
+        self.count += 1
+    }
+
+    // Returns the batch as brokers keep it.
+    fn seal(self, body octets.Octets, code i64, from producer) octets.Octets {
+        // The checksum covers all of this.
+        var inner = octets.New()
+        putNumber(&inner, code, 2)
+        putNumber(&inner, self.count - 1, 4)
+        putNumber(&inner, self.first, 8)
+        putNumber(&inner, self.latest, 8)
+        putNumber(&inner, from.id, 8)
+        putNumber(&inner, from.epoch, 2)
+        putNumber(&inner, from.sequence, 4)
+        putNumber(&inner, self.count, 4)
+        inner.Add(body)
+        var out = octets.New()
+        putNumber(&out, 0, 8)
+        putCount(&out, inner.Len() + 9)
+        putNumber(&out, -1, 4)
+        putNumber(&out, 2, 1)
+        out.PushBig(crc.Sum(inner, crc.CRC32C()), 4)
+        out.Add(inner)
+        out
+    }
+}
+
+fn newSheet() sheet {
+    sheet { body = octets.New() count = 0 first = 0 latest = 0 }
+}
+
+fn putRecord(
+    &into octets.Octets,
+    one Message,
+    offset i64,
+    passed i64
+) void {
+    var body = octets.New()
+    body.Push(0)
+    putPacked(&body, passed)
+    putPacked(&body, offset)
+    putData(&body, one.Key)
+    putData(&body, one.Value)
+    putPacked(&body, octets.Signed(u64.From(one.Headers.Len())))
+    one.Headers.Each(fn(at usize, header Header) void capture(&body) {
+        const name = octets.FromText(header.Name)
+        putPacked(&body, octets.Signed(u64.From(name.Len())))
+        body.Add(name)
+        putPacked(&body, octets.Signed(u64.From(header.Value.Len())))
+        body.Add(header.Value)
+    })
+    putPacked(&into, octets.Signed(u64.From(body.Len())))
+    into.Add(body)
+}
+
+fn putData(&into octets.Octets, value Option<octets.Octets>) void {
+    match value {
+        None: putPacked(&into, -1)
+        Some(held): {
+            putPacked(&into, octets.Signed(u64.From(held.Len())))
+            into.Add(held)
+        }
+    }
+}
+
+fn codeOf(packing Packing) i64 {
+    match packing {
+        None: 0
+        Gzip: 1
+        Snappy: 2
+        LZ4: 3
+        Zstd: 4
+    }
+}
+
+fn pack(
+    data octets.Octets,
+    packing Packing
+) Result<octets.Octets, Error> {
+    match packing {
+        None: .Ok(data.Copy())
+        Gzip: zipped(data)
+        Snappy: .Ok(snappy.CompressJava(data))
+        LZ4: .Ok(lz4.Compress(data))
+        Zstd: .Ok(zstd.Compress(data, .Fast))
+    }
+}
+
+fn zipped(data octets.Octets) Result<octets.Octets, Error> {
+    const level = flate.DefaultCompression()
+    const out = flate.Compress(.Gzip, level, data.Bytes()) else error {
+        return .Err(.Unusable(reason = flate.Describe(error)))
+    }
+    .Ok(octets.FromBytes(out))
+}
+
+// Bounds what one batch may unpack to.
+fn mostUnpacked() usize {
+    268435456
+}
+
+fn unpack(
+    data octets.Octets,
+    code u64
+) Result<octets.Octets, Error> {
+    if code == 0 return .Ok(data.Copy())
+    if code == 1 {
+        const out = flate.Decompress(
+            .Gzip,
+            data.Bytes(),
+            u64.From(mostUnpacked())
+        ) else error {
+            return .Err(.Protocol(reason = flate.Describe(error)))
+        }
+        return .Ok(octets.FromBytes(out))
+    }
+    const out = unpackOther(data, code) else reason {
+        return .Err(.Protocol(reason = reason))
+    }
+    .Ok(out)
+}
+
+fn unpackOther(
+    data octets.Octets,
+    code u64
+) Result<octets.Octets, String> {
+    if code == 2 return snappy.DecompressJava(data, mostUnpacked())
+    if code == 3 return lz4.Decompress(data, mostUnpacked())
+    if code == 4 return zstd.Decompress(data, mostUnpacked())
+    .Err("the records are packed in a way that is not known")
+}
+
+// Where records come from, and from which offset on they are wanted.
+struct origin {
+    topic String
+    partition u64
+    from i64
+}
+
+// Records, and where the next ones start.
+struct found {
+    records vec.Vec<Record>
+    next i64
+    // Holds the transactions that were given up, by where they start.
+    dropped vec.Vec<drop>
+}
+
+// A transaction that was given up. Its records do not count.
+struct drop {
+    producer i64
+    first i64
+    isOver bool
+}
+
+methods found {
+    // Tells whether a batch belongs to a transaction that was given up.
+    fn isDropped(self, producer i64, base i64) bool {
+        var out = false
+        self.dropped.Each(fn(at usize, one drop) void capture(
+                &out,
+                producer,
+                base
+            ) {
+                const isIn = one.first <= base && !one.isOver
+                if isIn && one.producer == producer {
+                    out = true
+                }
+            })
+        out
+    }
+
+    // Ends the transaction of a producer at its mark.
+    fn finish(&self, producer i64, base i64) void {
+        var at usize = 0
+        while at < self.dropped.Len() {
+            discard self.dropped.Edit(at, fn(&one drop) void capture(
+                    producer,
+                    base
+                ) {
+                    if one.producer == producer && one.first <= base {
+                        one.isOver = true
+                    }
+                })
+            at += 1
+        }
+    }
+}
+
+// Reads the batches of one partition. The last one is often cut off, as a
+// broker sends as many bytes as are allowed.
+fn readBatches(
+    data octets.Octets,
+    origin origin,
+    $dropped vec.Vec<drop>
+) Result<found, Error> {
+    var out = found {
+        records = vec.New<Record>()
+        next = origin.from
+        dropped = dropped
+    }
+    var from = read($data.Copy())
+    while from.left() >= 17 {
+        const base = from.signed(8)
+        const size = from.signed(4)
+        if size < 9 return .Err(damaged())
+        if octets.Unsigned(size) > u64.From(from.left()) {
+            break
+        }
+        var batch = read($from.part(size))
+        const fault = readBatch(&batch, base, origin, &out)
+        match fault {
+            Some(error): {
+                return .Err(error)
+            }
+            None: {}
+        }
+    }
+    .Ok(out)
+}
+
+fn readBatch(
+    &batch reader,
+    base i64,
+    origin origin,
+    &out found
+) Option<Error> {
+    batch.pause()
+    if batch.unsigned(1) != 2 {
+        return .Some(.Protocol(
+                reason = "the records are from before Kafka 0.11"
+            ))
+    }
+    const wanted = batch.unsigned(4)
+    const inner = batch.data.Part(batch.at, batch.data.Len())
+    if crc.Sum(inner, crc.CRC32C()) != wanted return .Some(refused(2))
+    const marks = batch.unsigned(2)
+    const last = batch.signed(4)
+    const first = batch.signed(8)
+    const latest = batch.signed(8)
+    const producer = batch.signed(8)
+    // The rest about the producer is for brokers.
+    discard batch.part(6)
+    const count = batch.signed(4)
+    if batch.isBad return .Some(damaged())
+    if base + last >= out.next {
+        out.next = base + last + 1
+    }
+    if (marks & 32) != 0 {
+        // Marks of transactions are no records.
+        out.finish(producer, base)
+        return .None
+    }
+    if (marks & 16) != 0 && out.isDropped(producer, base) return .None
+    const data = batch.data.Part(batch.at, batch.data.Len())
+    const body = unpack(data, marks & 7) else error {
+        return .Some(error)
+    }
+    // The topic may keep when the broker got them instead.
+    const got = latest if (marks & 8) != 0 else -1
+    var from = read($body)
+    readRecords(&from, count, base, first, got, origin, &out)
+    if from.isBad return .Some(damaged())
+    .None
+}
+
+fn readRecords(
+    &from reader,
+    count i64,
+    base i64,
+    first i64,
+    got i64,
+    origin origin,
+    &out found
+) void {
+    var left = count
+    while left > 0 && !from.isBad {
+        left -= 1
+        var one = readRecord(&from, base, first, origin)
+        if got >= 0 {
+            one.Time = got
+        }
+        if one.Offset >= origin.from && !from.isBad {
+            out.records.Push($one)
+        }
+    }
+}
+
+fn readRecord(
+    &from reader,
+    base i64,
+    first i64,
+    origin origin
+) Record {
+    const size = from.packed()
+    var one = read($from.part(size))
+    discard one.unsigned(1)
+    const passed = one.packed()
+    const offset = one.packed()
+    const key = readData(&one)
+    const value = readData(&one)
+    var headers = vec.New<Header>()
+    var left = one.packed()
+    while left > 0 && !one.isBad {
+        left -= 1
+        const nameSize = one.packed()
+        const name = one.part(nameSize)
+        const held = readData(&one)
+        headers.Push(Header {
+            Name = nameOr(name)
+            Value = dataOr(held)
+        })
+    }
+    if one.isBad {
+        from.isBad = true
+    }
+    Record {
+        Topic = text.Copy(origin.topic)
+        Partition = origin.partition
+        Offset = base + offset
+        Time = first + passed
+        Key = key
+        Value = value
+        Headers = headers
+    }
+}
+
+fn nameOr(data octets.Octets) String {
+    const out = data.Text() else {
+        return data.Hex()
+    }
+    out
+}
+
+fn dataOr(data Option<octets.Octets>) octets.Octets {
+    match data {
+        Some(held): held.Copy()
+        None: octets.New()
+    }
+}
+
+fn readData(&from reader) Option<octets.Octets> {
+    const size = from.packed()
+    if size < 0 return .None
+    .Some(from.part(size))
+}

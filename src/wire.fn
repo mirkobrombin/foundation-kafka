@@ -1,0 +1,142 @@
+package kafka
+
+import octets
+import std.text
+
+// Reads an answer. When it ends too early or a size makes no sense, it only
+// gives zeros from there on and remembers that.
+struct reader {
+    data octets.Octets
+    at usize
+    isBad bool
+
+    fn left(self) usize {
+        self.data.Len() - self.at
+    }
+
+    fn unsigned(&self, size usize) u64 {
+        if self.isBad || self.left() < size {
+            self.isBad = true
+            return 0
+        }
+        const out = self.data.Big(self.at, size)
+        self.at += size
+        out
+    }
+
+    fn signed(&self, size usize) i64 {
+        const value = self.unsigned(size)
+        const one u64 = 1
+        const top = one << (u64.From(size) * 8 - 1)
+        if value < top return octets.Signed(value)
+        const all u64 = 0xFFFFFFFFFFFFFFFF
+        // The rest of the bits are those of the sign.
+        octets.Signed(value | (all - top - (top - 1)))
+    }
+
+    // Skips the time that the broker made the client wait.
+    fn pause(&self) void {
+        discard self.unsigned(4)
+    }
+
+    fn truth(&self) bool {
+        self.unsigned(1) != 0
+    }
+
+    // Returns a part of the data, or nothing when it is too long.
+    fn part(&self, size i64) octets.Octets {
+        const count = octets.Unsigned(size)
+        if size < 0 return octets.New()
+        if self.isBad || count > u64.From(self.left()) {
+            self.isBad = true
+            return octets.New()
+        }
+        const start = self.at
+        self.at += usize.From(count)
+        self.data.Part(start, self.at)
+    }
+
+    fn text(&self) String {
+        const size = self.signed(2)
+        const part = self.part(size)
+        const out = part.Text() else {
+            self.isBad = true
+            return ""
+        }
+        out
+    }
+
+    // Reads bytes that may be missing.
+    fn blob(&self) Option<octets.Octets> {
+        const size = self.signed(4)
+        if size < 0 return .None
+        .Some(self.part(size))
+    }
+
+    // Reads how many parts a list has. None is empty, so there cannot be more
+    // than bytes.
+    fn count(&self) usize {
+        const size = self.signed(4)
+        if size < 0 return 0
+        const out = octets.Unsigned(size)
+        if out > u64.From(self.left()) {
+            self.isBad = true
+            return 0
+        }
+        usize.From(out)
+    }
+
+    // Reads a number of which small ones take few bytes. The lowest bit is
+    // the sign.
+    fn packed(&self) i64 {
+        var out u64 = 0
+        var shift u64 = 0
+        while shift < 64 {
+            const byte = self.unsigned(1)
+            out = out | ((byte & 127) << shift)
+            if byte < 128 {
+                const half = octets.Signed(out >> 1)
+                if out % 2 == 0 return half
+                return -half - 1
+            }
+            shift += 7
+        }
+        self.isBad = true
+        0
+    }
+}
+
+fn read($data octets.Octets) reader {
+    reader { data = data at = 0 isBad = false }
+}
+
+fn putNumber(&into octets.Octets, value i64, size usize) void {
+    into.PushBig(octets.Unsigned(value), size)
+}
+
+fn putCount(&into octets.Octets, count usize) void {
+    into.PushBig(u64.From(count), 4)
+}
+
+fn putText(&into octets.Octets, value String) void {
+    into.PushBig(text.ByteLen(value), 2)
+    into.AddText(value)
+}
+
+// Puts a text that is missing.
+fn putNoText(&into octets.Octets) void {
+    putNumber(&into, -1, 2)
+}
+
+fn putBlob(&into octets.Octets, value octets.Octets) void {
+    putCount(&into, value.Len())
+    into.Add(value)
+}
+
+fn putPacked(&into octets.Octets, value i64) void {
+    if value >= 0 {
+        into.PushVarint(octets.Unsigned(value) * 2)
+        return
+    }
+    into.PushVarint(octets.Unsigned(-(value + 1)) * 2 + 1)
+}

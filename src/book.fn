@@ -1,0 +1,554 @@
+package kafka
+
+import foundation.worker
+import octets
+import std.concurrent
+import std.format
+import std.text
+import vec
+
+// What a client knows about a topic.
+@concurrent.Transferable()
+struct place {
+    name String
+    code i64
+    isInner bool
+    // Holds the address of the broker that leads each partition, or nothing
+    // while there is none.
+    leaders vec.Vec<String>
+
+    fn Copy(self) place {
+        place {
+            name = text.Copy(self.name)
+            code = self.code
+            isInner = self.isInner
+            leaders = copyNames(self.leaders)
+        }
+    }
+
+    fn leader(self, partition u64) String {
+        const at = usize.From(partition)
+        const out = self.leaders.At(at, text.Copy) else {
+            return ""
+        }
+        out
+    }
+}
+
+// What brokers say about themselves and the topics.
+@concurrent.Transferable()
+struct cluster {
+    brokers vec.Vec<String>
+    controller String
+    places vec.Vec<place>
+}
+
+struct reachWant {
+    address String
+    // Tells that the broker will wait with its answers.
+    isSlow bool
+    reply Sender<Sender<call>>
+}
+
+struct placeWant {
+    topic String
+    reply Sender<Option<place>>
+}
+
+struct laneWant {
+    topic String
+    partition u64
+    reply Sender<Sender<post>>
+}
+
+// What tasks want from the one that knows the brokers.
+enum note {
+    // The way to a broker.
+    Reach(want reachWant)
+    // What is known about a topic.
+    Place(want placeWant)
+    // The way for records to a partition.
+    Lane(want laneWant)
+    // The addresses of all brokers, with the controller in front.
+    Brokers(reply Sender<vec.Vec<String>>)
+    // Brings news.
+    News(cluster cluster)
+    // Ends the client after what is on its way.
+    Close
+    // Says that no lane needs the book any more.
+    Closed
+}
+
+struct lane {
+    posts Sender<post>
+    serving Task<void>
+}
+
+// What is known.
+struct shelf {
+    config Config
+    known vec.Vec<String>
+    controller String
+    lines vec.Map<line>
+    places vec.Map<place>
+    lanes vec.Map<lane>
+}
+
+// Keeps what the tasks of a client share. It never waits for a broker.
+task serveBook(
+    $config Config,
+    $notes Receiver<note>,
+    $self Sender<note>
+) void {
+    var shelf = shelf {
+        known = copyNames(config.Brokers)
+        config = config
+        controller = ""
+        lines = vec.NewMap<line>()
+        places = vec.NewMap<place>()
+        lanes = vec.NewMap<lane>()
+    }
+    const crew = worker.NewSupervisor()
+    while true {
+        const received = notes.receive()
+        const next = received else {
+            return
+        }
+        match next {
+            Reach(want): {
+                const reachWant { address isSlow reply } = want
+                // The task may have gone in the meantime.
+                discard reply.send(shelf.lineTo(address, isSlow))
+            }
+            Place(want): {
+                const placeWant { topic reply } = want
+                // The task may have gone in the meantime.
+                discard reply.send(shelf.places.At(topic, copyPlace))
+            }
+            Lane(want): {
+                const laneWant { topic partition reply } = want
+                const way = shelf.laneTo(topic, partition, self)
+                // The task may have gone in the meantime.
+                discard reply.send(way)
+            }
+            Brokers(reply): {
+                // The task may have gone in the meantime.
+                discard reply.send(shelf.brokers())
+            }
+            News(cluster): shelf.learn($cluster)
+            Close: {
+                const lanes = shelf.takeLanes()
+                crew.Start(spawn closeLanes($lanes, self.clone()))
+            }
+            Closed: {
+                const ending = $crew.ShutdownTask()
+                $ending.wait()
+                const closing = spawn closeLines($shelf.takeLines())
+                $closing.wait()
+                return
+            }
+        }
+    }
+}
+
+// Waits until the lanes have sent what they have.
+task closeLanes(
+    $lanes vec.Vec<lane>,
+    $book Sender<note>
+) void {
+    var left = lanes
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            break
+        }
+        const lane { posts serving } = next
+        discard posts
+        $serving.wait()
+    }
+    // The book is there until it hears this.
+    discard book.send(.Closed)
+}
+
+task closeLines($lines vec.Vec<line>) void {
+    var left = lines
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            return
+        }
+        const closing = spawn closeLine($next)
+        $closing.wait()
+    }
+}
+
+fn copyPlace(one place) place {
+    one.Copy()
+}
+
+methods shelf {
+    fn lineTo(&self, address String, isSlow bool) Sender<call> {
+        const mark = "slow " if isSlow else "fast "
+        const key = mark + address
+        var out Option<Sender<call>> = .None
+        discard self.lines.Visit(key, fn(one line) void capture(&out) {
+            out = .Some(one.calls.clone())
+        })
+        const held = out else {
+            const made = openLine(self.config, address)
+            const calls = made.calls.clone()
+            discard self.lines.Set(text.Copy(key), $made)
+            return calls
+        }
+        held
+    }
+
+    fn laneTo(
+        &self,
+        topic String,
+        partition u64,
+        notes Sender<note>
+    ) Sender<post> {
+        const key = format.U64(partition) + " " + topic
+        var out Option<Sender<post>> = .None
+        discard self.lanes.Visit(key, fn(one lane) void capture(&out) {
+            out = .Some(one.posts.clone())
+        })
+        const held = out else {
+            const Channel { sender receiver } = channel<post>(256)
+            const posts = sender.clone()
+            const serving = spawn serveLane(
+                notes.clone(),
+                copyPacking(self.config.Packing),
+                text.Copy(topic),
+                partition,
+                $receiver
+            )
+            const made = lane { posts = sender serving = serving }
+            discard self.lanes.Set(text.Copy(key), $made)
+            return posts
+        }
+        held
+    }
+
+    fn takeLanes(&self) vec.Vec<lane> {
+        var out = vec.New<lane>()
+        var names = vec.New<String>()
+        self.lanes.Each(fn(key String, one lane) void capture(&names) {
+            names.Push(text.Copy(key))
+        })
+        names.Each(fn(at usize, key String) void capture(&self, &out) {
+            const one = self.lanes.Remove(key) else {
+                return
+            }
+            out.Push($one)
+        })
+        out
+    }
+
+    fn takeLines(&self) vec.Vec<line> {
+        var out = vec.New<line>()
+        var names = vec.New<String>()
+        self.lines.Each(fn(key String, one line) void capture(&names) {
+            names.Push(text.Copy(key))
+        })
+        names.Each(fn(at usize, key String) void capture(&self, &out) {
+            const one = self.lines.Remove(key) else {
+                return
+            }
+            out.Push($one)
+        })
+        out
+    }
+
+    // Returns the brokers to ask, with those of the settings at the end, as
+    // all others may be gone.
+    fn brokers(self) vec.Vec<String> {
+        var out = vec.New<String>()
+        if self.controller != "" {
+            out.Push(text.Copy(self.controller))
+        }
+        self.known.Each(fn(at usize, one String) void capture(&out) {
+            out.Push(text.Copy(one))
+        })
+        self.config.Brokers.Each(fn(at usize, one String) void capture(
+                &out
+            ) {
+                out.Push(text.Copy(one))
+            })
+        out
+    }
+
+    fn learn(&self, $news cluster) void {
+        const cluster { brokers controller places } = news
+        if !brokers.IsEmpty() {
+            self.known = brokers
+            self.controller = controller
+        }
+        places.Each(fn(at usize, one place) void capture(&self) {
+            if one.code == 0 {
+                discard self.places.Set(text.Copy(one.name), $one.Copy())
+            } else {
+                discard self.places.Remove(one.name)
+            }
+        })
+    }
+}
+
+// Asks a broker over the connection that the client has with it.
+task askAt(
+    $book Sender<note>,
+    $address String,
+    isSlow bool,
+    $question question
+) Result<octets.Octets, Error> {
+    const Channel { sender receiver } = channel<Sender<call>>(1)
+    const sent = book.send(.Reach(want = reachWant {
+        address = address
+        isSlow = isSlow
+        reply = sender
+    }))
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    const calls = received else {
+        return .Err(.Gone)
+    }
+    const talking = spawn askLine($calls, $question)
+    const done = $talking.wait()
+    done
+}
+
+// Asks the brokers in turn until one answers.
+task askAny(
+    $book Sender<note>,
+    $question question
+) Result<octets.Octets, Error> {
+    const Channel { sender receiver } = channel<vec.Vec<String>>(1)
+    const sent = book.send(.Brokers(reply = sender))
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    const brokers = received else {
+        return .Err(.Gone)
+    }
+    var last Error = .Unusable(reason = "there are no brokers to ask")
+    var at usize = 0
+    while at < brokers.Len() {
+        const address = brokers.At(at, text.Copy) else {
+            break
+        }
+        at += 1
+        const talking = spawn askAt(
+            book.clone(),
+            $address,
+            false,
+            copyQuestion(question)
+        )
+        const done = $talking.wait()
+        match done {
+            Ok(data): {
+                return .Ok(data)
+            }
+            Err(error): {
+                last = error
+            }
+        }
+    }
+    .Err(last)
+}
+
+fn copyQuestion(one question) question {
+    question {
+        api = one.api
+        version = one.version
+        body = one.body.Copy()
+        extra = one.extra
+    }
+}
+
+// Asks about topics, or about all when there are none, and tells the book.
+task study(
+    $book Sender<note>,
+    $topics vec.Vec<String>
+) Result<cluster, Error> {
+    var question = asking(3, 4)
+    if topics.IsEmpty() {
+        putNumber(&question.body, -1, 4)
+    } else {
+        putNames(&question.body, topics)
+    }
+    // No topic is made by asking about it.
+    question.body.Push(0)
+    const talking = spawn askAny(book.clone(), $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    const news = readCluster($data) else error {
+        return .Err(error)
+    }
+    const copy = copyCluster(news)
+    const sent = book.send(.News(cluster = copy))
+    sent else {
+        return .Err(.Gone)
+    }
+    .Ok(news)
+}
+
+fn putNames(&into octets.Octets, names vec.Vec<String>) void {
+    putCount(&into, names.Len())
+    names.Each(fn(at usize, one String) void capture(&into) {
+        putText(&into, one)
+    })
+}
+
+fn copyCluster(one cluster) cluster {
+    var places = vec.New<place>()
+    one.places.Each(fn(at usize, held place) void capture(&places) {
+        places.Push(held.Copy())
+    })
+    cluster {
+        brokers = copyNames(one.brokers)
+        controller = text.Copy(one.controller)
+        places = places
+    }
+}
+
+fn readCluster($data octets.Octets) Result<cluster, Error> {
+    var from = read($data)
+    from.pause()
+    var addresses = vec.NewMap<String>()
+    var brokers = vec.New<String>()
+    var left = from.count()
+    while left > 0 && !from.isBad {
+        left -= 1
+        const id = from.signed(4)
+        const host = from.text()
+        const address = addressOf(host, from.unsigned(4))
+        discard from.text()
+        brokers.Push(text.Copy(address))
+        discard addresses.Set(format.I64(id), $address)
+    }
+    discard from.text()
+    const controller = addressFor(addresses, from.signed(4))
+    var places = vec.New<place>()
+    left = from.count()
+    while left > 0 && !from.isBad {
+        left -= 1
+        places.Push(readPlace(&from, addresses))
+    }
+    if from.isBad return .Err(damaged())
+    .Ok(cluster {
+        brokers = brokers
+        controller = controller
+        places = places
+    })
+}
+
+fn addressOf(host String, port u64) String {
+    const digits = format.U64(port)
+    const colon = text.Find(host, ":")
+    if colon.IsSome() return "[" + host + "]:" + digits
+    host + ":" + digits
+}
+
+fn addressFor(addresses vec.Map<String>, id i64) String {
+    const out = addresses.At(format.I64(id), text.Copy) else {
+        return ""
+    }
+    out
+}
+
+fn readPlace(&from reader, addresses vec.Map<String>) place {
+    const code = from.signed(2)
+    const name = from.text()
+    const isInner = from.truth()
+    var left = from.count()
+    const most = left
+    var leaders = vec.New<String>()
+    while leaders.Len() < most {
+        leaders.Push("")
+    }
+    while left > 0 && !from.isBad {
+        left -= 1
+        discard from.unsigned(2)
+        const index = from.unsigned(4)
+        const leader = addressFor(addresses, from.signed(4))
+        skipNumbers(&from)
+        skipNumbers(&from)
+        if index < u64.From(most) {
+            discard leaders.Put(usize.From(index), $leader)
+        }
+    }
+    place {
+        name = name
+        code = code
+        isInner = isInner
+        leaders = leaders
+    }
+}
+
+fn skipNumbers(&from reader) void {
+    const count = from.count()
+    discard from.part(octets.Signed(u64.From(count) * 4))
+}
+
+// Returns what is known about a topic. When that is nothing, or not to be
+// trusted any more, it asks a broker.
+task placeOf(
+    $book Sender<note>,
+    $topic String,
+    isStale bool
+) Result<place, Error> {
+    if !isStale {
+        const Channel { sender receiver } = channel<Option<place>>(1)
+        const want = placeWant { topic = text.Copy(topic) reply = sender }
+        const sent = book.send(.Place(want = want))
+        sent else {
+            return .Err(.Gone)
+        }
+        const received = receiver.receive()
+        const known = received else {
+            return .Err(.Gone)
+        }
+        match known {
+            Some(held): {
+                return .Ok(held)
+            }
+            None: {}
+        }
+    }
+    var topics = vec.New<String>()
+    topics.Push($topic)
+    const studying = spawn study($book, $topics)
+    const studied = $studying.wait()
+    const news = studied else error {
+        return .Err(error)
+    }
+    const found = news.places.At(0, copyPlace) else {
+        return .Err(refused(3))
+    }
+    if found.code != 0 return .Err(refused(found.code))
+    .Ok(found)
+}
+
+// Returns the address of the broker that leads a partition.
+task leaderOf(
+    $book Sender<note>,
+    $topic String,
+    partition u64,
+    isStale bool
+) Result<String, Error> {
+    const finding = spawn placeOf($book, $topic, isStale)
+    const found = $finding.wait()
+    const place = found else error {
+        return .Err(error)
+    }
+    if usize.From(partition) >= place.leaders.Len() {
+        return .Err(refused(3))
+    }
+    const address = place.leader(partition)
+    if address == "" return .Err(refused(5))
+    .Ok(address)
+}

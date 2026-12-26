@@ -1,0 +1,223 @@
+package kafka
+
+import octets
+import std.text
+import vec
+
+// A partition that is read, and from where on.
+struct share {
+    topic String
+    partition u64
+    next i64
+    // Tells since when a member of a group reads it.
+    round i64
+
+    fn copy(self) share {
+        share {
+            topic = text.Copy(self.topic)
+            partition = self.partition
+            next = self.next
+            round = self.round
+        }
+    }
+}
+
+fn copyShare(one share) share {
+    one.copy()
+}
+
+// Asks for the records of partitions that one broker leads.
+fn fetching(shares vec.Vec<share>, wait u64) question {
+    var out = asking(1, 10)
+    out.extra = wait * 1000000
+    putNumber(&out.body, -1, 4)
+    out.body.PushBig(wait, 4)
+    putNumber(&out.body, 1, 4)
+    // All partitions together, and then each one, give no more than this,
+    // unless a single batch is larger.
+    putNumber(&out.body, 33554432, 4)
+    // Records of transactions come only when these are done.
+    out.body.Push(1)
+    putNumber(&out.body, 0, 4)
+    putNumber(&out.body, -1, 4)
+    putCount(&out.body, shares.Len())
+    shares.Each(fn(at usize, one share) void capture(&out) {
+        putText(&out.body, one.topic)
+        putCount(&out.body, 1)
+        out.body.PushBig(one.partition, 4)
+        putNumber(&out.body, -1, 4)
+        putNumber(&out.body, one.next, 8)
+        putNumber(&out.body, -1, 8)
+        putNumber(&out.body, 1048576, 4)
+    })
+    putCount(&out.body, 0)
+    out
+}
+
+// What came for one partition.
+struct catch {
+    topic String
+    partition u64
+    result Result<Piece, Error>
+}
+
+fn readCatches(
+    $data octets.Octets,
+    shares vec.Vec<share>
+) Result<vec.Vec<catch>, Error> {
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    if code != 0 return .Err(refused(code))
+    discard from.unsigned(4)
+    var out = vec.New<catch>()
+    var topics = from.count()
+    while topics > 0 && !from.isBad {
+        topics -= 1
+        const topic = from.text()
+        var partitions = from.count()
+        while partitions > 0 && !from.isBad {
+            partitions -= 1
+            const one = readCatch(&from, topic, shares)
+            out.Push($one)
+        }
+    }
+    if from.isBad return .Err(damaged())
+    .Ok(out)
+}
+
+fn readCatch(
+    &from reader,
+    topic String,
+    shares vec.Vec<share>
+) catch {
+    const partition = from.unsigned(4)
+    const code = from.signed(2)
+    const end = from.signed(8)
+    discard from.unsigned(8)
+    discard from.unsigned(8)
+    var dropped = vec.New<drop>()
+    var left = from.count()
+    while left > 0 && !from.isBad {
+        left -= 1
+        const producer = from.signed(8)
+        const first = from.signed(8)
+        dropped.Push(drop {
+            producer = producer
+            first = first
+            isOver = false
+        })
+    }
+    const data = dataOr(from.blob())
+    const origin = origin {
+        topic = text.Copy(topic)
+        partition = partition
+        from = nextOf(shares, topic, partition)
+    }
+    catch {
+        topic = text.Copy(topic)
+        partition = partition
+        result = pieceIn(code, data, origin, $dropped, end)
+    }
+}
+
+fn pieceIn(
+    code i64,
+    data octets.Octets,
+    origin origin,
+    $dropped vec.Vec<drop>,
+    end i64
+) Result<Piece, Error> {
+    if code != 0 return .Err(refused(code))
+    const got = readBatches(data, origin, $dropped) else error {
+        return .Err(error)
+    }
+    const found { records next dropped as rest } = got
+    .Ok(Piece { Records = records Next = next End = end })
+}
+
+fn nextOf(shares vec.Vec<share>, topic String, partition u64) i64 {
+    var out i64 = 0
+    shares.Each(fn(at usize, one share) void capture(
+            &out,
+            topic,
+            partition
+        ) {
+            const isSame = one.partition == partition
+            if isSame && text.Compare(one.topic, topic) == 0 {
+                out = one.next
+            }
+        })
+    out
+}
+
+task fetchOne(
+    $book Sender<note>,
+    $topic String,
+    partition u64,
+    offset i64,
+    wait u64
+) Result<Piece, Error> {
+    var tries = 0
+    while true {
+        const share = share {
+            topic = text.Copy(topic)
+            partition = partition
+            next = offset
+            round = 0
+        }
+        const asking = spawn fetchOnce(book.clone(), $share, wait, tries > 0)
+        const asked = $asking.wait()
+        const error = pieceFault(asked) else {
+            return asked
+        }
+        tries += 1
+        if tries > 6 || !isPassing(error) return .Err(error)
+        const resting = pause(200)
+        const isRested = $resting.wait()
+        if !isRested return .Err(.Gone)
+    }
+    .Err(.Gone)
+}
+
+fn pieceFault(result Result<Piece, Error>) Option<Error> {
+    match result {
+        Ok(value): .None
+        Err(error): .Some(copyError(error))
+    }
+}
+
+task fetchOnce(
+    $book Sender<note>,
+    $share share,
+    wait u64,
+    isStale bool
+) Result<Piece, Error> {
+    const finding = spawn leaderOf(
+        book.clone(),
+        text.Copy(share.topic),
+        share.partition,
+        isStale
+    )
+    const found = $finding.wait()
+    const address = found else error {
+        return .Err(error)
+    }
+    var shares = vec.New<share>()
+    shares.Push($share)
+    const question = fetching(shares, wait)
+    const talking = spawn askAt($book, $address, true, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    const caught = readCatches($data, shares) else error {
+        return .Err(error)
+    }
+    var catches = caught
+    const first = catches.Pop() else {
+        return .Err(damaged())
+    }
+    const catch { topic partition result } = first
+    result
+}

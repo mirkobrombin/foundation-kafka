@@ -1,0 +1,677 @@
+package kafka
+
+import octets
+import std.concurrent
+import std.text
+import std.time
+import vec
+
+// Where a record is.
+@concurrent.Transferable()
+struct Place {
+    // Holds the partition.
+    Partition u64
+    // Holds the offset, or -1 when the broker had the record already and does
+    // not say where.
+    Offset i64
+}
+
+// A topic, and how many partitions it has.
+@concurrent.Transferable()
+struct Topic {
+    // Holds the name.
+    Name String
+    // Counts the partitions.
+    Partitions u64
+    // Tells that Kafka itself keeps things there.
+    IsInternal bool
+}
+
+// Records of one partition.
+@concurrent.Transferable()
+struct Piece {
+    // Holds the records in order. There may be none.
+    Records vec.Vec<Record>
+    // Holds the offset to go on from.
+    Next i64
+    // Holds the offset after the last record of the partition. The distance to
+    // `Next` tells how far behind a reader is.
+    End i64
+}
+
+// A place to read a partition from.
+enum From {
+    // The oldest record that is still there.
+    Oldest
+    // Only what comes from now on.
+    Newest
+    // The first record of a time or later, in thousandths of a second since
+    // 1970.
+    Time(moment i64)
+}
+
+fn copyFrom(from From) From {
+    match from {
+        Oldest: .Oldest
+        Newest: .Newest
+        Time(moment): .Time(moment = moment)
+    }
+}
+
+// Works with the brokers for several tasks.
+@concurrent.Transferable()
+struct Handle {
+    book Sender<note>
+
+    // Returns another handle to the same client, for another task.
+    fn Clone(self) Handle {
+        Handle { book = self.book.clone() }
+    }
+
+    // Sends a record and waits until all brokers that keep it have it. Records
+    // of several tasks go out together. To keep the order of two records, wait
+    // for the first one or use `SendAll`.
+    fn Send(self, $message Message) Task<Result<Place, Error>> {
+        spawn sendOne(self.book.clone(), $message)
+    }
+
+    // Sends records at once. Those for the same partition keep their order.
+    // Returns where each one is. After an error some may be there and some
+    // not.
+    fn SendAll(
+        self,
+        $messages vec.Vec<Message>
+    ) Task<Result<vec.Vec<Place>, Error>> {
+        spawn sendAll(self.book.clone(), $messages)
+    }
+
+    // Returns the records of a partition from an offset on. When there are
+    // none it waits for some as long as given.
+    fn Fetch(
+        self,
+        topic String,
+        partition u64,
+        offset i64,
+        patience time.Duration
+    ) Task<Result<Piece, Error>> {
+        const wait = octets.Unsigned(patience.Nanoseconds()) / 1000000
+        spawn fetchOne(
+            self.book.clone(),
+            text.Copy(topic),
+            partition,
+            offset,
+            wait
+        )
+    }
+
+    // Returns the offset to read a partition from.
+    fn Offset(
+        self,
+        topic String,
+        partition u64,
+        from From
+    ) Task<Result<i64, Error>> {
+        spawn offsetOf(
+            self.book.clone(),
+            text.Copy(topic),
+            partition,
+            copyFrom(from)
+        )
+    }
+
+    // Returns all topics that the user may see.
+    fn Topics(self) Task<Result<vec.Vec<Topic>, Error>> {
+        spawn listTopics(self.book.clone())
+    }
+
+    // Makes a topic. Each partition is kept by as many brokers as there are
+    // copies.
+    fn CreateTopic(
+        self,
+        name String,
+        partitions u64,
+        copies u64
+    ) Task<Result<void, Error>> {
+        self.CreateTopicWith(name, partitions, copies, vec.New<Setting>())
+    }
+
+    // Makes a topic with settings of its own.
+    fn CreateTopicWith(
+        self,
+        name String,
+        partitions u64,
+        copies u64,
+        settings vec.Vec<Setting>
+    ) Task<Result<void, Error>> {
+        var question = asking(19, 2)
+        putCount(&question.body, 1)
+        putText(&question.body, name)
+        question.body.PushBig(partitions, 4)
+        question.body.PushBig(copies, 2)
+        putCount(&question.body, 0)
+        putCount(&question.body, settings.Len())
+        settings.Each(fn(at usize, one Setting) void capture(&question) {
+            putText(&question.body, one.Name)
+            putText(&question.body, one.Value)
+        })
+        putNumber(&question.body, 15000, 4)
+        question.body.Push(0)
+        spawn changeTopic(self.book.clone(), $question, true)
+    }
+
+    // Removes a topic with all that it holds.
+    fn DeleteTopic(self, name String) Task<Result<void, Error>> {
+        var question = asking(20, 1)
+        putCount(&question.body, 1)
+        putText(&question.body, name)
+        putNumber(&question.body, 15000, 4)
+        spawn changeTopic(self.book.clone(), $question, false)
+    }
+}
+
+// A setting of a topic, such as `retention.ms`.
+@concurrent.Transferable()
+struct Setting {
+    // Holds the name.
+    Name String
+    // Holds the value.
+    Value String
+}
+
+// Settings with which a topic keeps only the last record of each key.
+fn Compacted() vec.Vec<Setting> {
+    var out = vec.New<Setting>()
+    out.Push(Setting { Name = "cleanup.policy" Value = "compact" })
+    out
+}
+
+// A client of one cluster. It connects to each broker when there is something
+// to ask, and again when a connection was lost.
+struct Client {
+    serving Task<void>
+    // Works with the brokers. Give other tasks a clone of it.
+    Handle Handle
+
+    // Ends the client when what was sent has arrived. Other tasks cannot use
+    // their handles any more.
+    fn Close($self) Task<void> {
+        const Client { serving Handle } = self
+        spawn closeClient($serving, $Handle)
+    }
+}
+
+task closeClient($serving Task<void>, $handle Handle) void {
+    const Handle { book } = handle
+    // It may have ended already.
+    discard book.send(.Close)
+    $serving.wait()
+}
+
+// Makes a client. Dropping it ends all of its connections.
+fn Open($config Config) own Client {
+    const Channel { sender receiver } = channel<note>(64)
+    const serving = spawn serveBook($config, $receiver, sender.clone())
+    own Client { serving = serving Handle = Handle { book = sender } }
+}
+
+task sendOne(
+    $book Sender<note>,
+    $message Message
+) Result<Place, Error> {
+    var messages = vec.New<Message>()
+    messages.Push($message)
+    const sending = spawn sendAll($book, $messages)
+    const sent = $sending.wait()
+    const places = sent else error {
+        return .Err(error)
+    }
+    const place = places.At(0, copySpot) else {
+        return .Err(damaged())
+    }
+    .Ok(place)
+}
+
+fn copySpot(one Place) Place {
+    Place { Partition = one.Partition Offset = one.Offset }
+}
+
+// Records of one call that go to the same partition.
+struct heap {
+    topic String
+    partition u64
+    records vec.Vec<Message>
+    weight usize
+    // Holds which records of the call they are.
+    spots vec.Words
+}
+
+// Records that were given to a lane.
+struct sendingHeap {
+    partition u64
+    spots vec.Words
+    receiver Receiver<posted>
+}
+
+task sendAll(
+    $book Sender<note>,
+    $messages vec.Vec<Message>
+) Result<vec.Vec<Place>, Error> {
+    const count = messages.Len()
+    var places = vec.New<Place>()
+    while places.Len() < count {
+        places.Push(Place { Partition = 0 Offset = -1 })
+    }
+    const sorting = spawn sort(book.clone(), $messages)
+    const sorted = $sorting.wait()
+    const piles = sorted else error {
+        return .Err(error)
+    }
+    var heaps = piles
+    var waiting = vec.New<sendingHeap>()
+    while !heaps.IsEmpty() {
+        const next = heaps.Remove(0) else {
+            break
+        }
+        const giving = spawn give(book.clone(), $next)
+        const given = $giving.wait()
+        const one = given else error {
+            return .Err(error)
+        }
+        waiting.Push($one)
+    }
+    var fault Option<Error> = .None
+    while !waiting.IsEmpty() {
+        const next = waiting.Pop() else {
+            break
+        }
+        const sendingHeap { partition spots receiver } = next
+        const received = receiver.receive()
+        const done = received else {
+            return .Err(.Gone)
+        }
+        const posted { result } = done
+        match result {
+            Ok(base): note(&places, spots, partition, base)
+            Err(error): {
+                fault = .Some(error)
+            }
+        }
+    }
+    const reason = fault else {
+        return .Ok(places)
+    }
+    .Err(reason)
+}
+
+fn note(
+    &places vec.Vec<Place>,
+    spots vec.Words,
+    partition u64,
+    base i64
+) void {
+    var at usize = 0
+    while at < spots.Len() {
+        const offset = placed(base, octets.Signed(u64.From(at)))
+        const place = Place { Partition = partition Offset = offset }
+        discard places.Put(usize.From(spots.At(at)), $place)
+        at += 1
+    }
+}
+
+// Puts the records for each partition together, in their order.
+task sort(
+    $book Sender<note>,
+    $messages vec.Vec<Message>
+) Result<vec.Vec<heap>, Error> {
+    var left = messages
+    // The last one is the fastest to take away.
+    var turned = vec.New<Message>()
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            break
+        }
+        turned.Push($next)
+    }
+    var out = vec.New<heap>()
+    var places = vec.NewMap<place>()
+    const dice = octets.Unsigned(now()) + anyNumber()
+    var spot u64 = 0
+    while !turned.IsEmpty() {
+        const message = turned.Pop() else {
+            break
+        }
+        if !places.Has(message.Topic) {
+            const topic = text.Copy(message.Topic)
+            const finding = spawn placeSoon(book.clone(), $topic)
+            const found = $finding.wait()
+            const place = found else error {
+                return .Err(error)
+            }
+            discard places.Set(text.Copy(message.Topic), $place)
+        }
+        const known = places.At(message.Topic, copyPlace) else {
+            return .Err(.Gone)
+        }
+        const count = u64.From(known.leaders.Len())
+        if count == 0 return .Err(refused(3))
+        const partition = choose(message, count, dice)
+        if partition >= count return .Err(refused(3))
+        pile(&out, $message, partition, spot)
+        spot += 1
+    }
+    .Ok(out)
+}
+
+// Returns any number.
+fn anyNumber() u64 {
+    const words = octets.FromText(UUID.NewV4().String())
+    words.Little(28, 8)
+}
+
+// Chooses the partition by the key, as the Java client does. Records without
+// a key that are sent together go to the same one.
+fn choose(message Message, count u64, dice u64) u64 {
+    const asked = copyNumber(message.Partition)
+    match asked {
+        Some(partition): {
+            return partition
+        }
+        None: {}
+    }
+    const held = copyData(message.Key)
+    match held {
+        Some(key): (murmur(key) & 0x7FFFFFFF) % count
+        None: dice % count
+    }
+}
+
+fn pile(
+    &heaps vec.Vec<heap>,
+    $message Message,
+    partition u64,
+    spot u64
+) void {
+    const weight = message.weight()
+    var last Option<usize> = .None
+    heaps.Each(fn(at usize, one heap) void capture(
+            &last,
+            message,
+            partition
+        ) {
+            const isSame = one.partition == partition
+            if isSame && text.Compare(one.topic, message.Topic) == 0 {
+                last = .Some(at)
+            }
+        })
+    var at = heaps.Len()
+    match last {
+        Some(found): {
+            if weightAt(heaps, found) + weight <= mostInBatch() {
+                at = found
+            }
+        }
+        None: {}
+    }
+    if at == heaps.Len() {
+        heaps.Push(heap {
+            topic = text.Copy(message.Topic)
+            partition = partition
+            records = vec.New<Message>()
+            weight = 0
+            spots = vec.NewWords()
+        })
+    }
+    var held Option<Message> = .Some(message)
+    discard heaps.Edit(at, fn(&one heap) void capture(&held, weight, spot) {
+        const taken = replace held with .None
+        const record = taken else {
+            return
+        }
+        one.records.Push($record)
+        one.weight += weight
+        one.spots.Push(spot)
+    })
+}
+
+fn weightAt(heaps vec.Vec<heap>, at usize) usize {
+    var out usize = 0
+    discard heaps.Visit(at, fn(one heap) void capture(&out) {
+        out = one.weight
+    })
+    out
+}
+
+// Gives records to the lane of their partition.
+task give(
+    $book Sender<note>,
+    $heap heap
+) Result<sendingHeap, Error> {
+    const heap { topic partition records weight spots } = heap
+    const Channel { sender receiver } = channel<Sender<post>>(1)
+    const want = laneWant {
+        topic = topic
+        partition = partition
+        reply = sender
+    }
+    const sent = book.send(.Lane(want = want))
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    const lane = received else {
+        return .Err(.Gone)
+    }
+    const answering = channel<posted>(1)
+    const Channel { sender as back receiver as answers } = answering
+    const gone = lane.send(post {
+        records = records
+        weight = weight
+        reply = back
+    })
+    gone else {
+        return .Err(.Gone)
+    }
+    .Ok(sendingHeap {
+        partition = partition
+        spots = spots
+        receiver = answers
+    })
+}
+
+// Looks a topic up, for some time if need be, as one that was just made is
+// not known everywhere at once.
+task placeSoon(
+    $book Sender<note>,
+    $topic String
+) Result<place, Error> {
+    var tries = 0
+    var last Error = .Gone
+    while tries < 6 {
+        const finding = spawn placeOf(book.clone(), text.Copy(topic), tries > 0)
+        const found = $finding.wait()
+        match found {
+            Ok(place): {
+                return .Ok(place)
+            }
+            Err(error): {
+                last = error
+            }
+        }
+        if !isPassing(last) return .Err(last)
+        tries += 1
+        const resting = pause(100)
+        const isRested = $resting.wait()
+        if !isRested return .Err(.Gone)
+    }
+    .Err(last)
+}
+
+// The hash of the Java client, MurmurHash2 with a seed of its own.
+fn murmur(data octets.Octets) u64 {
+    const all u64 = 0xFFFFFFFF
+    const factor u64 = 0x5BD1E995
+    var hash u64 = 0x9747B28C ^ u64.From(data.Len())
+    var at usize = 0
+    while data.Len() - at >= 4 {
+        var word = (data.Little(at, 4) * factor) & all
+        word = word ^ (word >> 24)
+        word = (word * factor) & all
+        hash = ((hash * factor) & all) ^ word
+        at += 4
+    }
+    const rest = data.Len() - at
+    if rest > 0 {
+        hash = ((hash ^ data.Little(at, rest)) * factor) & all
+    }
+    hash = hash ^ (hash >> 13)
+    hash = (hash * factor) & all
+    hash ^ (hash >> 15)
+}
+
+task listTopics(
+    $book Sender<note>
+) Result<vec.Vec<Topic>, Error> {
+    const studying = spawn study($book, vec.New<String>())
+    const studied = $studying.wait()
+    const news = studied else error {
+        return .Err(error)
+    }
+    var out = vec.New<Topic>()
+    news.places.Each(fn(at usize, one place) void capture(&out) {
+        out.Push(Topic {
+            Name = text.Copy(one.name)
+            Partitions = u64.From(one.leaders.Len())
+            IsInternal = one.isInner
+        })
+    })
+    out.Sort(fn(left Topic, right Topic) i32 {
+        text.Compare(left.Name, right.Name)
+    })
+    .Ok(out)
+}
+
+// Makes or removes a topic, which only the controller does.
+task changeTopic(
+    $book Sender<note>,
+    $question question,
+    hasReason bool
+) Result<void, Error> {
+    const studying = spawn study(book.clone(), vec.New<String>())
+    const studied = $studying.wait()
+    const news = studied else error {
+        return .Err(error)
+    }
+    discard news
+    var patient = question
+    patient.extra = 15000000000
+    const talking = spawn askAny(book.clone(), $patient)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    var from = read($data)
+    from.pause()
+    discard from.count()
+    discard from.text()
+    const code = from.signed(2)
+    var reason = ""
+    if hasReason {
+        const size = from.signed(2)
+        reason = nameOr(from.part(size))
+    }
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refusedFor(code, reason))
+    .Ok
+}
+
+task offsetOf(
+    $book Sender<note>,
+    $topic String,
+    partition u64,
+    $from From
+) Result<i64, Error> {
+    var tries = 0
+    while true {
+        const asking = spawn offsetOnce(
+            book.clone(),
+            text.Copy(topic),
+            partition,
+            copyFrom(from),
+            tries > 0
+        )
+        const asked = $asking.wait()
+        const error = faultIn(asked) else {
+            return asked
+        }
+        tries += 1
+        if tries > 6 || !isPassing(error) return .Err(error)
+        const resting = pause(200)
+        const isRested = $resting.wait()
+        if !isRested return .Err(.Gone)
+    }
+    .Err(.Gone)
+}
+
+fn faultIn(result Result<i64, Error>) Option<Error> {
+    match result {
+        Ok(value): .None
+        Err(error): .Some(copyError(error))
+    }
+}
+
+fn momentOf(from From) i64 {
+    match from {
+        Oldest: -2
+        Newest: -1
+        Time(moment): moment
+    }
+}
+
+task offsetOnce(
+    $book Sender<note>,
+    $topic String,
+    partition u64,
+    $from From,
+    isStale bool
+) Result<i64, Error> {
+    const moment = momentOf(from)
+    const finding = spawn leaderOf(
+        book.clone(),
+        text.Copy(topic),
+        partition,
+        isStale
+    )
+    const found = $finding.wait()
+    const address = found else error {
+        return .Err(error)
+    }
+    var question = asking(2, 2)
+    putNumber(&question.body, -1, 4)
+    question.body.Push(1)
+    putCount(&question.body, 1)
+    putText(&question.body, topic)
+    putCount(&question.body, 1)
+    question.body.PushBig(partition, 4)
+    putNumber(&question.body, moment, 8)
+    const talking = spawn askAt(book.clone(), $address, false, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    var reader = read($data)
+    reader.pause()
+    discard reader.count()
+    discard reader.text()
+    discard reader.count()
+    discard reader.unsigned(4)
+    const code = reader.signed(2)
+    discard reader.unsigned(8)
+    const offset = reader.signed(8)
+    if reader.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    if offset >= 0 || moment < 0 return .Ok(offset)
+    // There is no record as late as that, so the next one is.
+    const looking = spawn offsetOf($book, $topic, partition, .Newest)
+    const looked = $looking.wait()
+    looked
+}

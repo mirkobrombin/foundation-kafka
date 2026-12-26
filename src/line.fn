@@ -1,0 +1,446 @@
+package kafka
+
+import octets
+import std.collections
+import std.concurrent
+import std.text
+import std.time
+import stream
+import tls
+
+// What a task asks a broker.
+@concurrent.Transferable()
+struct question {
+    api u64
+    version u64
+    body octets.Octets
+    // Holds how many nanoseconds the broker may think longer than usual.
+    extra u64
+}
+
+fn asking(api u64, version u64) question {
+    question { api = api version = version body = octets.New() extra = 0 }
+}
+
+// A question for the task that has the connection.
+struct call {
+    question question
+    reply Sender<answer>
+}
+
+struct answer {
+    result Result<octets.Octets, Error>
+}
+
+// A connection of its own. It ends when this is dropped.
+struct line {
+    calls Sender<call>
+    serving Task<void>
+}
+
+fn openLine(config Config, address String) line {
+    const Channel { sender receiver } = channel<call>(64)
+    const serving = spawn serveLine(
+        config.Copy(),
+        text.Copy(address),
+        $receiver
+    )
+    line { calls = sender serving = serving }
+}
+
+// Closes a connection when nobody else can ask over it any more.
+task closeLine($line line) void {
+    const line { calls serving } = line
+    discard calls
+    $serving.wait()
+}
+
+// Asks a broker and waits for the answer.
+task askLine(
+    $calls Sender<call>,
+    $question question
+) Result<octets.Octets, Error> {
+    const Channel { sender receiver } = channel<answer>(1)
+    const sent = calls.send(call { question = question reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    const got = received else {
+        return .Err(.Gone)
+    }
+    const answer { result } = got
+    result
+}
+
+// Splits `host:port`. An IPv6 address stands in brackets.
+fn targetOf(config Config, address String) Option<stream.Target> {
+    const data = octets.FromText(address)
+    var at = data.Len()
+    while at > 0 && data.At(at - 1) != 58 {
+        at -= 1
+    }
+    if at < 2 return .None
+    const port = portOf(data, at)
+    if port == 0 || port > 65535 return .None
+    var start usize = 0
+    var end = at - 1
+    if data.At(0) == 91 && data.At(end - 1) == 93 {
+        start = 1
+        end -= 1
+    }
+    const host = data.Part(start, end).Text() else {
+        return .None
+    }
+    var out = stream.To(host, port)
+    out.Timeout = config.Timeout
+    out.Secure = secureFor(config.Secure, host)
+    .Some(out)
+}
+
+fn portOf(data octets.Octets, start usize) u64 {
+    var out u64 = 0
+    var at = start
+    while at < data.Len() {
+        const byte = data.At(at)
+        if byte < 48 || byte > 57 || out > 65535 return 0
+        out = out * 10 + byte - 48
+        at += 1
+    }
+    out
+}
+
+fn secureFor(
+    settings Option<tls.Config>,
+    host String
+) Option<tls.Config> {
+    const held = copySecure(settings) else {
+        return .None
+    }
+    var out = held
+    out.ServerName = text.Copy(host)
+    .Some(out)
+}
+
+// Writes a question as it goes over the line.
+fn frame(question question, number u64, name String) octets.Octets {
+    var head = octets.New()
+    head.PushBig(question.api, 2)
+    head.PushBig(question.version, 2)
+    head.PushBig(number, 4)
+    putText(&head, name)
+    var out = octets.New()
+    putCount(&out, head.Len() + question.body.Len())
+    out.Add(head)
+    out.Add(question.body)
+    out
+}
+
+// Bounds what an answer may take.
+fn mostAnswered() u64 {
+    536870912
+}
+
+// Takes the next whole answer off a stream, or nothing when it is not there
+// yet.
+fn takeAnswer(&current stream.Stream) Result<Option<octets.Octets>, Error> {
+    if current.Len() < 4 return .Ok(.None)
+    const size = current.Held.Big(current.From, 4)
+    if size < 4 || size > mostAnswered() {
+        return .Err(.Protocol(reason = "an answer has a wrong size"))
+    }
+    if current.Len() - 4 < usize.From(size) return .Ok(.None)
+    current.Skip(4)
+    const out = current.Take(usize.From(size))
+    .Ok(.Some(out))
+}
+
+// A task that waits for an answer.
+struct pending {
+    number u64
+    extra u64
+    reply Sender<answer>
+}
+
+// An answer that is ready, and the task that waits for it.
+struct delivery {
+    reply Sender<answer>
+    result Result<octets.Octets, Error>
+}
+
+// What the task with the connection knows.
+struct desk {
+    name String
+    number u64
+    usual u64
+    first Option<own pending>
+    extra u64
+    isIdle bool
+    queue own collections.Queue<own pending>
+    ready own collections.Queue<own delivery>
+}
+
+fn newDesk(config Config) desk {
+    desk {
+        name = text.Copy(config.Name)
+        number = 0
+        usual = octets.Unsigned(config.Timeout.Nanoseconds())
+        first = .None
+        extra = 0
+        isIdle = true
+        queue = collections.NewQueue<own pending>()
+        ready = collections.NewQueue<own delivery>()
+    }
+}
+
+methods desk {
+    fn add(&self, $one call, &out octets.Octets) void {
+        const call { question reply } = one
+        self.number = (self.number + 1) % 1000000000
+        out.Add(frame(question, self.number, self.name))
+        const held = own pending {
+            number = self.number
+            extra = question.extra
+            reply = reply
+        }
+        if self.isIdle {
+            self.follow(.Some(held))
+        } else {
+            self.queue.Enqueue($held)
+        }
+    }
+
+    // Puts the next task in front.
+    fn follow(&self, $next Option<own pending>) void {
+        match next {
+            None: {
+                self.isIdle = true
+            }
+            Some(held): {
+                self.isIdle = false
+                self.extra = held.extra
+                self.first = .Some(held)
+            }
+        }
+    }
+
+    // Tells everybody who waits that there will be no answer.
+    fn fail(&self, $reason Error) void {
+        const first = replace self.first with .None
+        self.refuse($first, reason)
+        while !self.queue.IsEmpty() {
+            self.refuse(self.queue.Dequeue(), reason)
+        }
+        self.isIdle = true
+    }
+
+    fn refuse(&self, $one Option<own pending>, reason Error) void {
+        const held = one else {
+            return
+        }
+        const pending { number extra reply } = held
+        self.ready.Enqueue(own delivery {
+            reply = reply
+            result = .Err(copyError(reason))
+        })
+    }
+
+    fn take(&self) own collections.Queue<own delivery> {
+        replace self.ready with collections.NewQueue<own delivery>()
+    }
+
+    // Returns how long the next answer may take.
+    fn patience(self) u64 {
+        const forever u64 = 4611686018427387904
+        if self.isIdle return forever
+        self.usual + self.extra
+    }
+
+    // Hands out all answers that are there. Returns what is wrong with them.
+    fn read(&self, &current stream.Stream) Option<Error> {
+        while true {
+            const taken = takeAnswer(&current) else error {
+                return .Some(error)
+            }
+            const data = taken else {
+                return .None
+            }
+            const first = replace self.first with .None
+            const held = first else {
+                return .Some(.Protocol(reason = "nobody asked for an answer"))
+            }
+            const pending { number extra reply } = held
+            if data.Big(0, 4) != number {
+                self.first = .Some(own pending {
+                    number = number
+                    extra = extra
+                    reply = reply
+                })
+                return .Some(.Protocol(reason = "an answer is out of order"))
+            }
+            self.ready.Enqueue(own delivery {
+                reply = reply
+                result = .Ok(data.Part(4, data.Len()))
+            })
+            const next = self.queue.Dequeue()
+            self.follow($next)
+        }
+        .None
+    }
+}
+
+// Connects whenever there is something to ask, until nobody can ask any more.
+task serveLine(
+    $config Config,
+    $address String,
+    $calls Receiver<call>
+) void {
+    var inbox = calls
+    while true {
+        const received = inbox.receive()
+        const first = received else {
+            return
+        }
+        const opening = spawn enter(config.Copy(), text.Copy(address))
+        const opened = $opening.wait()
+        match opened {
+            Err(reason): {
+                const call { question reply } = first
+                // The task may have gone in the meantime.
+                discard reply.send(answer { result = .Err(reason) })
+            }
+            Ok(connected): {
+                const running = spawn talk(
+                    $connected,
+                    newDesk(config),
+                    $first,
+                    $inbox
+                )
+                const ended = $running.wait()
+                const next = ended else {
+                    return
+                }
+                inbox = next
+            }
+        }
+    }
+}
+
+// Sends questions and hands out answers until the connection ends. Returns
+// the inbox for the next one, or nothing when nobody can ask any more.
+task talk(
+    $connected own stream.Stream,
+    $empty desk,
+    $first call,
+    $calls Receiver<call>
+) Option<Receiver<call>> {
+    const started = connected.Listen()
+    var inbox = calls
+    const live = started else reason {
+        const call { question reply } = first
+        // The task may have gone in the meantime.
+        discard reply.send(answer { result = .Err(.Network(reason = reason)) })
+        return .Some(inbox)
+    }
+    const stream.Live { Stream Arrivals Listening } = live
+    var current = Stream
+    var desk = empty
+    var out = octets.New()
+    desk.add($first, &out)
+    while true {
+        // Others may have asked in the meantime. All goes out at once.
+        var isGathering = out.Len() > 0
+        while isGathering {
+            select {
+                const more = inbox.receive(): desk.add($more, &out)
+                timeout 0.nanoseconds: {
+                    isGathering = false
+                }
+                else error: {
+                    isGathering = false
+                }
+            }
+            isGathering = isGathering && out.Len() < 1048576
+        }
+        if out.Len() > 0 {
+            const data = replace out with octets.New()
+            const writing = current.Write($data)
+            const written = $writing.wait()
+            const next = written else reason {
+                const ending = spawn finish($desk, .Network(reason = reason))
+                $ending.wait()
+                return .Some(inbox)
+            }
+            current = next
+        }
+        const patience = desk.patience()
+        select {
+            const more = inbox.receive(): desk.add($more, &out)
+            const arrival = Arrivals.receive(): {
+                const entering = current.Enter($arrival)
+                const entered = $entering.wait()
+                const next = entered else reason {
+                    const ending = spawn finish(
+                        $desk,
+                        .Network(reason = reason)
+                    )
+                    $ending.wait()
+                    return .Some(inbox)
+                }
+                current = next
+                const fault = desk.read(&current)
+                match fault {
+                    Some(reason): {
+                        const ending = spawn finish($desk, $reason)
+                        $ending.wait()
+                        return .Some(inbox)
+                    }
+                    None: {}
+                }
+            }
+            timeout patience: {
+                const ending = spawn finish(
+                    $desk,
+                    .Network(reason = .Timeout)
+                )
+                $ending.wait()
+                return .Some(inbox)
+            }
+            else error: {
+                // Nobody can ask any more, so nobody waits.
+                discard Listening
+                return .None
+            }
+        }
+        const handing = spawn hand($desk.take())
+        $handing.wait()
+    }
+    .None
+}
+
+// Hands out what is ready, and tells the others why there is no more.
+task finish($from desk, $reason Error) void {
+    var desk = from
+    desk.fail($reason)
+    const handing = spawn hand($desk.take())
+    $handing.wait()
+}
+
+// Sends answers to the tasks that wait for them.
+task hand($answers own collections.Queue<own delivery>) void {
+    var ready = answers
+    while !ready.IsEmpty() {
+        const next = ready.Dequeue() else {
+            return
+        }
+        const delivery { reply result } = next
+        // The task may have gone in the meantime.
+        discard reply.send(answer { result = result })
+    }
+}
+
+// Waits for thousandths of a second. Gives false when the task shall end
+// instead.
+fn pause(milliseconds u64) Task<bool> {
+    stream.Rest(time.Milliseconds(milliseconds))
+}

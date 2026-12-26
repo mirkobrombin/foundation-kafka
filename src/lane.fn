@@ -1,0 +1,380 @@
+package kafka
+
+import octets
+import std.text
+import vec
+
+// Records for one partition that go out together.
+struct post {
+    records vec.Vec<Message>
+    weight usize
+    reply Sender<posted>
+}
+
+// Where the first record of a post is.
+struct posted {
+    result Result<i64, Error>
+}
+
+// Bounds what one batch may take, as brokers allow a million bytes and some
+// most of the time.
+fn mostInBatch() usize {
+    900000
+}
+
+// Records that go out together, and the tasks that wait for them.
+struct bundle {
+    posts Receiver<post>
+    // Holds the next records, when they do not fit any more.
+    held Option<post>
+    sheet sheet
+    waiting vec.Vec<receipt>
+}
+
+// Sends the records for one partition in order, and as many at once as have
+// come while others were on their way.
+task serveLane(
+    $book Sender<note>,
+    $packing Packing,
+    $topic String,
+    partition u64,
+    $posts Receiver<post>
+) void {
+    var from = nobody()
+    var inbox = posts
+    var next Option<post> = .None
+    while true {
+        const gathering = spawn gather($inbox, $replace next with .None)
+        const gathered = $gathering.wait()
+        const bundle = gathered else {
+            return
+        }
+        const bundle { posts as rest held sheet waiting } = bundle
+        inbox = rest
+        next = held
+        const packed = pack(sheet.body, packing) else error {
+            const telling = spawn tell($waiting, .Err(error))
+            $telling.wait()
+            continue
+        }
+        const code = codeOf(packing)
+        const count = sheet.count
+        const load = load {
+            topic = text.Copy(topic)
+            partition = partition
+            sheet = sheet
+            packed = packed
+            code = code
+        }
+        const sending = spawn deliver(book.clone(), $load, $from)
+        const sent = $sending.wait()
+        const outcome { from as later result } = sent
+        from = later
+        if from.id >= 0 {
+            from.sequence += count
+        }
+        const telling = spawn tell($waiting, $result)
+        $telling.wait()
+    }
+}
+
+// Waits for records, and takes all that are there. Returns nothing when no
+// more can come.
+task gather(
+    $posts Receiver<post>,
+    $early Option<post>
+) Option<bundle> {
+    var inbox = posts
+    var next = early
+    if next.IsNone() {
+        const received = inbox.receive()
+        const got = received else {
+            return .None
+        }
+        next = .Some(got)
+    }
+    const first = next else {
+        return .None
+    }
+    const clock = now()
+    var out = newSheet()
+    var weight = first.weight
+    var waiting = vec.New<receipt>()
+    var held Option<post> = .None
+    waiting.Push(enlist(&out, $first, clock))
+    var isGathering = true
+    while isGathering {
+        var more Option<post> = .None
+        select {
+            const one = inbox.receive(): {
+                more = .Some(one)
+            }
+            timeout 0.nanoseconds: {}
+            else error: {}
+        }
+        const one = more else {
+            break
+        }
+        weight += one.weight
+        isGathering = weight <= mostInBatch()
+        if isGathering {
+            waiting.Push(enlist(&out, $one, clock))
+        } else {
+            held = .Some(one)
+        }
+    }
+    .Some(bundle {
+        posts = inbox
+        held = held
+        sheet = out
+        waiting = waiting
+    })
+}
+
+// A task that waits for its records, and which they are in the batch.
+struct receipt {
+    first i64
+    reply Sender<posted>
+}
+
+fn enlist(&sheet sheet, $post post, clock i64) receipt {
+    const post { records weight reply } = post
+    const first = sheet.count
+    records.Each(fn(at usize, one Message) void capture(&sheet, clock) {
+        sheet.add(one, clock)
+    })
+    receipt { first = first reply = reply }
+}
+
+task tell($waiting vec.Vec<receipt>, $result Result<i64, Error>) void {
+    var left = waiting
+    var base i64 = 0
+    var fault Option<Error> = .None
+    match result {
+        Ok(found): {
+            base = found
+        }
+        Err(error): {
+            fault = .Some(error)
+        }
+    }
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            return
+        }
+        const receipt { first reply } = next
+        // The task may have gone in the meantime.
+        discard reply.send(posted { result = shifted(fault, base, first) })
+    }
+}
+
+fn shifted(
+    fault Option<Error>,
+    base i64,
+    by i64
+) Result<i64, Error> {
+    match fault {
+        Some(error): .Err(copyError(error))
+        None: .Ok(placed(base, by))
+    }
+}
+
+// A broker that has the records already may not say where.
+fn placed(base i64, by i64) i64 {
+    if base < 0 return -1
+    base + by
+}
+
+// A batch on its way.
+struct load {
+    topic String
+    partition u64
+    sheet sheet
+    packed octets.Octets
+    code i64
+}
+
+struct outcome {
+    from producer
+    result Result<i64, Error>
+}
+
+// Sends a batch until a broker has it. The broker knows the producer and the
+// sequence, so it keeps a batch once, even if it comes several times.
+task deliver(
+    $book Sender<note>,
+    $load load,
+    $first producer
+) outcome {
+    var from = first
+    var held = load
+    var tries = 0
+    var last Error = .Gone
+    while tries < 35 {
+        if tries > 0 {
+            const resting = pause(waitBefore(tries))
+            const isRested = $resting.wait()
+            if !isRested {
+                break
+            }
+        }
+        tries += 1
+        const sending = spawn deliverOnce(
+            book.clone(),
+            $held,
+            $from,
+            tries > 1
+        )
+        const sent = $sending.wait()
+        const attempt { load as back from as later result } = sent
+        held = back
+        from = later
+        const base = result else error {
+            last = error
+            if !isPassing(last) && !isUnknownProducer(Code(last)) {
+                break
+            }
+            continue
+        }
+        return outcome { from = from result = .Ok(base) }
+    }
+    // It is not known what the broker has, so counting starts anew.
+    outcome { from = nobody() result = .Err(last) }
+}
+
+// Waits longer from one try to the next.
+fn waitBefore(tries i32) u64 {
+    if tries > 5 return 1000
+    var out u64 = 25
+    var left = tries
+    while left > 0 {
+        out = out * 2
+        left -= 1
+    }
+    out
+}
+
+struct attempt {
+    load load
+    from producer
+    result Result<i64, Error>
+}
+
+task deliverOnce(
+    $book Sender<note>,
+    $load load,
+    $first producer,
+    isStale bool
+) attempt {
+    var from = first
+    if from.id < 0 || from.sequence > 2000000000 {
+        const naming = spawn newProducer(book.clone())
+        const named = $naming.wait()
+        from = nobody()
+        match named {
+            Ok(fresh): {
+                from = fresh
+            }
+            Err(error): {
+                // Old brokers may not allow it. Then a batch may be there
+                // twice after a lost connection.
+                if isPassing(error) {
+                    return attempt {
+                        load = load
+                        from = from
+                        result = .Err(error)
+                    }
+                }
+            }
+        }
+    }
+    const data = load.sheet.seal(load.packed, load.code, from)
+    const sending = spawn produce(
+        $book,
+        text.Copy(load.topic),
+        load.partition,
+        $data,
+        isStale
+    )
+    const sent = $sending.wait()
+    const base = sent else error {
+        const number = Code(error)
+        if number == 46 {
+            return attempt { load = load from = from result = .Ok(-1) }
+        }
+        if isUnknownProducer(number) {
+            from = nobody()
+        }
+        return attempt { load = load from = from result = .Err(error) }
+    }
+    attempt { load = load from = from result = .Ok(base) }
+}
+
+// Tells whether a broker does not know the producer or its count.
+fn isUnknownProducer(code i64) bool {
+    code == 45 || code == 47 || code == 59
+}
+
+// Gets a number, by which brokers know this producer.
+task newProducer($book Sender<note>) Result<producer, Error> {
+    var question = asking(22, 0)
+    putNoText(&question.body)
+    putNumber(&question.body, 60000, 4)
+    const talking = spawn askAny($book, $question)
+    const done = $talking.wait()
+    const data = done else error {
+        return .Err(error)
+    }
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    const id = from.signed(8)
+    const epoch = from.signed(2)
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    .Ok(producer { id = id epoch = epoch sequence = 0 })
+}
+
+task produce(
+    $book Sender<note>,
+    $topic String,
+    partition u64,
+    $data octets.Octets,
+    isStale bool
+) Result<i64, Error> {
+    const finding = spawn leaderOf(
+        book.clone(),
+        text.Copy(topic),
+        partition,
+        isStale
+    )
+    const found = $finding.wait()
+    const address = found else error {
+        return .Err(error)
+    }
+    var question = asking(0, 7)
+    putNoText(&question.body)
+    // All brokers that have the partition must have the records.
+    putNumber(&question.body, -1, 2)
+    putNumber(&question.body, 10000, 4)
+    putCount(&question.body, 1)
+    putText(&question.body, topic)
+    putCount(&question.body, 1)
+    question.body.PushBig(partition, 4)
+    putBlob(&question.body, data)
+    const talking = spawn askAt($book, $address, false, $question)
+    const done = $talking.wait()
+    const answer = done else error {
+        return .Err(error)
+    }
+    var from = read($answer)
+    discard from.count()
+    discard from.text()
+    discard from.count()
+    discard from.unsigned(4)
+    const code = from.signed(2)
+    const base = from.signed(8)
+    if from.isBad return .Err(damaged())
+    if code != 0 return .Err(refused(code))
+    .Ok(base)
+}

@@ -1,0 +1,145 @@
+package kafka
+
+import std.format
+import std.text
+import stream
+
+// What a broker says when it does not do something.
+struct Refusal {
+    // Holds the number that Kafka gives to the reason, such as 3 for a topic
+    // that is not there.
+    Code i64
+    // Holds the reason for people.
+    Reason String
+}
+
+// Tells why something did not work.
+enum Error {
+    // A broker does not do it.
+    Refused(refusal Refusal)
+    // The connection failed. It may have been done or not.
+    Network(reason stream.Error)
+    // What came is not what a broker says.
+    Protocol(reason String)
+    // The settings cannot work, for the reason given.
+    Unusable(reason String)
+    // The client is gone.
+    Gone
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Refused(refusal): "the broker refuses: " + refusal.Reason
+        Network(reason): stream.Reason(reason)
+        Protocol(reason): "the broker answers wrongly: " + reason
+        Unusable(reason): text.Copy(reason)
+        Gone: "the client is closed"
+    }
+}
+
+// Returns the number of a refusal, or zero for other errors.
+fn Code(error Error) i64 {
+    match error {
+        Refused(refusal): refusal.Code
+        _: 0
+    }
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Refused(refusal): refusedFor(refusal.Code, refusal.Reason)
+        Network(reason): .Network(reason = stream.CopyError(reason))
+        Protocol(reason): .Protocol(reason = text.Copy(reason))
+        Unusable(reason): .Unusable(reason = text.Copy(reason))
+        Gone: .Gone
+    }
+}
+
+fn refused(code i64) Error {
+    refusedFor(code, "")
+}
+
+fn refusedFor(code i64, reason String) Error {
+    var words = text.Copy(reason)
+    if words == "" {
+        words = nameOf(code)
+    }
+    .Refused(refusal = Refusal { Code = code Reason = words })
+}
+
+fn damaged() Error {
+    .Protocol(reason = "an answer ends too early")
+}
+
+// Tells whether the same request may work a little later, or at another
+// broker.
+fn isPassing(error Error) bool {
+    match error {
+        Refused(refusal): isPassingCode(refusal.Code)
+        Network(reason): true
+        _: false
+    }
+}
+
+// The leader of a partition moves, brokers start and stop, and groups are
+// moved from one broker to another.
+fn isPassingCode(code i64) bool {
+    if code == 3 || code == 13 || code == 56 return true
+    if code >= 5 && code <= 9 return true
+    if code >= 14 && code <= 16 return true
+    code == 19 || code == 20 || (code >= 74 && code <= 78)
+}
+
+// Tells whether somebody else leads the partition now.
+fn isMoved(code i64) bool {
+    if code == 3 || code == 5 || code == 6 return true
+    code == 9 || (code >= 74 && code <= 78)
+}
+
+fn nameOf(code i64) String {
+    if code < 3 return firstName(code)
+    if code < 17 return movedName(code)
+    if code < 31 return groupName(code)
+    lastName(code)
+}
+
+fn firstName(code i64) String {
+    if code == -1 return "something went wrong there"
+    if code == 1 return "there is nothing at the offset"
+    "the records are damaged"
+}
+
+fn movedName(code i64) String {
+    if code == 3 return "there is no such topic or partition"
+    if code == 5 return "the partition has no leader now"
+    if code == 6 return "another broker leads the partition"
+    if code == 7 return "the other brokers were too slow"
+    if code == 10 return "the record is too large"
+    if code == 15 return "the group has no coordinator now"
+    numberName(code)
+}
+
+fn groupName(code i64) String {
+    if code == 17 return "the topic has a wrong name"
+    if code == 22 return "the group has moved on"
+    if code == 25 return "the group does not know the member"
+    if code == 27 return "the group is shared out again"
+    if code == 29 return "the topic is not allowed"
+    if code == 30 return "the group is not allowed"
+    numberName(code)
+}
+
+fn lastName(code i64) String {
+    if code == 33 return "the way to log in is not known"
+    if code == 36 return "the topic is there already"
+    if code == 37 return "the count of partitions is wrong"
+    if code == 38 return "there are too few brokers for the copies"
+    if code == 45 return "the records are out of order"
+    if code == 58 return "the login is wrong"
+    numberName(code)
+}
+
+fn numberName(code i64) String {
+    "error " + format.I64(code)
+}

@@ -1,0 +1,461 @@
+package kafka
+
+import foundation.worker
+import octets
+import std.text
+import std.time
+import vec
+
+// What became of an order.
+struct handled {
+    farewell Option<farewell>
+    // Tells why the member has to join again.
+    fault Option<Error>
+    unsaved Option<commitOrder>
+}
+
+// Tells how far a partition was handed out.
+struct mark {
+    topic String
+    partition u64
+    next i64
+}
+
+// Where a member stands towards the group.
+struct standing {
+    calls Sender<call>
+    name String
+    member String
+    generation i64
+}
+
+// Reads the partitions and stays in touch with the group until it is shared
+// out again, or the member has left.
+task stay(
+    $config Config,
+    $book Sender<note>,
+    $rules Rules,
+    $from state,
+    $place placing,
+    $events Sender<Event>
+) state {
+    const placing { line shares } = place
+    const standing = standingOf(line.calls, rules.Name, from.person.seat)
+    const saving = spawn saveOpen(copyStanding(standing), $from)
+    const saved = $saving.wait()
+    var state = saved
+    if state.person.unsaved.IsNone() {
+        const working = spawn work(
+            $config,
+            $book,
+            $rules,
+            $state,
+            $shares,
+            $standing,
+            $events
+        )
+        const worked = $working.wait()
+        state = worked
+    } else {
+        discard standing
+    }
+    const closing = spawn closeLine($line)
+    $closing.wait()
+    state
+}
+
+// Commits what was left over when the group was shared out again.
+task saveOpen($at standing, $from state) state {
+    var state = from
+    const open = replace state.person.unsaved with .None
+    const one = open else {
+        return state
+    }
+    const held = copyHeld(state.person.seat.held)
+    const committing = spawn commitOne($at, $one, $held)
+    const done = $committing.wait()
+    const handled { farewell fault unsaved } = done
+    state.person.unsaved = unsaved
+    state
+}
+
+task work(
+    $config Config,
+    $book Sender<note>,
+    $rules Rules,
+    $state state,
+    $shares vec.Vec<share>,
+    $at standing,
+    $events Sender<Event>
+) state {
+    const missing = missingTopic(state.person.seat.counts, rules.Topics)
+    match missing {
+        Some(topic): {
+            const error = refusedFor(3, "there is no topic " + topic)
+            // Nobody may listen any more, which is found out later.
+            discard events.send(.Trouble(error = error))
+        }
+        None: {}
+    }
+    const Channel { sender as marks receiver as came } = channel<mark>(64)
+    const Channel { sender as beat receiver as beats } = channel<bool>(1)
+    const crew = worker.NewSupervisor()
+    crew.Start(spawn tick($beat, rules.Silence))
+    crew.Start(spawn readShares(
+            $config,
+            book.clone(),
+            copyFrom(rules.From),
+            $shares,
+            $events,
+            marks.clone(),
+            false
+        ))
+    const attending = spawn attend($at, $book, $state, $came, $beats)
+    const attended = $attending.wait()
+    // A member that has nothing to read stays too, so this end is kept.
+    discard marks
+    // This waits, while dropping the tasks would hold everything up.
+    const ending = $crew.CancelTask()
+    $ending.wait()
+    attended
+}
+
+// Does what tasks want from the group, and tells it now and then that the
+// member is there.
+task attend(
+    $at standing,
+    $book Sender<note>,
+    $from state,
+    $came Receiver<mark>,
+    $beats Receiver<bool>
+) state {
+    const state { person as before orders } = from
+    var person = before
+    var count = 0
+    var ending Option<Error> = .None
+    var isBeat = false
+    while ending.IsNone() && !person.isOver {
+        var next Option<order> = .None
+        isBeat = false
+        select {
+            const one = orders.receive(): {
+                next = .Some(one)
+            }
+            const one = came.receive(): person.seat.advance(one)
+            const one = beats.receive(): {
+                isBeat = true
+            }
+            else error: {
+                person.isOver = true
+            }
+        }
+        if isBeat {
+            count += 1
+            const checking = spawn checkGroup(
+                copyStanding(at),
+                book.clone(),
+                countsAt(person.seat.counts, count)
+            )
+            const checked = $checking.wait()
+            ending = checked
+        }
+        const command = next else {
+            continue
+        }
+        const obeying = spawn obey(copyStanding(at), $command, $person)
+        const obeyed = $obeying.wait()
+        const obeyed { person as later fault } = obeyed
+        person = later
+        ending = fault
+    }
+    person.seat.learnFrom(ending)
+    const after = state { person = person orders = orders }
+    if !isBeat return after
+    const saving = spawn saveLast($at, $after)
+    const saved = $saving.wait()
+    saved
+}
+
+struct obeyed {
+    person person
+    fault Option<Error>
+}
+
+// Does what a task wants.
+task obey($at standing, $command order, $from person) obeyed {
+    var person = from
+    const handling = spawn handleOrder(
+        $at,
+        $command,
+        copyHeld(person.seat.held)
+    )
+    const result = $handling.wait()
+    const handled { farewell fault unsaved } = result
+    person.isOver = farewell.IsSome()
+    person.farewell = farewell
+    person.unsaved = unsaved
+    obeyed { person = person fault = fault }
+}
+
+fn missingTopic(
+    counts Option<counts>,
+    topics vec.Vec<String>
+) Option<String> {
+    var out Option<String> = .None
+    match counts {
+        Some(known): known.names.Each(
+            fn(at usize, one String) void capture(&out, known, topics) {
+                if known.sizes.At(at) == 0 && hasName(topics, one) {
+                    out = .Some(text.Copy(one))
+                }
+            }
+        )
+        None: {}
+    }
+    out
+}
+
+// The one that shares out looks now and then whether there are more
+// partitions.
+fn countsAt(counts Option<counts>, beat i32) Option<counts> {
+    if beat % 8 != 0 return .None
+    match counts {
+        Some(known): .Some(counts {
+            names = copyNames(known.names)
+            sizes = known.sizes.Copy()
+        })
+        None: .None
+    }
+}
+
+fn standingOf(calls Sender<call>, name String, seat seat) standing {
+    standing {
+        calls = calls.clone()
+        name = text.Copy(name)
+        member = text.Copy(seat.member)
+        generation = seat.generation
+    }
+}
+
+fn copyStanding(at standing) standing {
+    standing {
+        calls = at.calls.clone()
+        name = text.Copy(at.name)
+        member = text.Copy(at.member)
+        generation = at.generation
+    }
+}
+
+methods seat {
+    fn learnFrom(&self, fault Option<Error>) void {
+        match fault {
+            Some(error): self.learn(error)
+            None: {}
+        }
+    }
+
+    fn advance(&self, one mark) void {
+        const next = one.next
+        const key = keyOf(one.topic, one.partition)
+        discard self.held.Edit(key, fn(&held holding) void capture(next) {
+            held.next = next
+        })
+    }
+}
+
+// Says when to tell the group that the member is there, several times within
+// the silence that is allowed.
+task tick($beat Sender<bool>, silence time.Duration) void {
+    const all = octets.Unsigned(silence.Nanoseconds()) / 1000000
+    var each = all / 5
+    if each > 3000 {
+        each = 3000
+    }
+    while true {
+        const resting = pause(each)
+        const isRested = $resting.wait()
+        if !isRested {
+            return
+        }
+        const sent = beat.send(true)
+        sent else {
+            return
+        }
+    }
+}
+
+// Tells the group that the member is there. Returns why it has to join again.
+task checkGroup(
+    $at standing,
+    $book Sender<note>,
+    $counts Option<counts>
+) Option<Error> {
+    var question = asking(12, 1)
+    putStanding(&question.body, at)
+    const talking = spawn askLine(at.calls.clone(), $question)
+    const done = $talking.wait()
+    const fault = plainFault($done)
+    if fault.IsSome() return fault
+    const known = counts else {
+        return .None
+    }
+    const counting = spawn countAll($book, copyNames(known.names))
+    const counted = $counting.wait()
+    const fresh = counted else {
+        // The topics can be looked at next time.
+        return .None
+    }
+    if fresh.isSame(known) return .None
+    .Some(refused(27))
+}
+
+fn putStanding(&into octets.Octets, at standing) void {
+    putText(&into, at.name)
+    putNumber(&into, at.generation, 4)
+    putText(&into, at.member)
+}
+
+// Reads an answer that only says whether it worked.
+fn plainFault($done Result<octets.Octets, Error>) Option<Error> {
+    const data = done else error {
+        return .Some(error)
+    }
+    var from = read($data)
+    from.pause()
+    const code = from.signed(2)
+    if from.isBad return .Some(damaged())
+    if code == 0 return .None
+    .Some(refused(code))
+}
+
+// Commits what tasks have asked for already, before the partitions go to
+// others.
+task saveLast($at standing, $from state) state {
+    const state { person as before orders } = from
+    var person = before
+    while !person.isOver {
+        var next Option<order> = .None
+        select {
+            const one = orders.receive(): {
+                next = .Some(one)
+            }
+            timeout 0.nanoseconds: {}
+            else error: {
+                person.isOver = true
+            }
+        }
+        const command = next else {
+            return state { person = person orders = orders }
+        }
+        const obeying = spawn obey(copyStanding(at), $command, $person)
+        const obeyed = $obeying.wait()
+        const obeyed { person as later fault } = obeyed
+        person = later
+        // It is too late for what does not work now.
+        const giving = spawn giveUp($replace person.unsaved with .None)
+        $giving.wait()
+    }
+    state { person = person orders = orders }
+}
+
+task handleOrder(
+    $at standing,
+    $command order,
+    $held vec.Map<holding>
+) handled {
+    match command {
+        Leave(reply): {
+            var question = asking(13, 1)
+            putText(&question.body, at.name)
+            putText(&question.body, at.member)
+            const talking = spawn askLine(at.calls.clone(), $question)
+            const done = $talking.wait()
+            const fault = plainFault($done)
+            return handled {
+                farewell = .Some(farewell { reply = reply fault = fault })
+                fault = .None
+                unsaved = .None
+            }
+        }
+        Commit(one): {
+            const committing = spawn commitOne($at, $one, $held)
+            const out = $committing.wait()
+            return out
+        }
+    }
+}
+
+task commitOne(
+    $at standing,
+    $one commitOrder,
+    $held vec.Map<holding>
+) handled {
+    var fault Option<Error> = .None
+    if roundIn(held, keyOf(one.topic, one.partition)) != one.round {
+        fault = .Some(refused(22))
+    } else {
+        var question = asking(8, 3)
+        putStanding(&question.body, at)
+        putNumber(&question.body, -1, 8)
+        putCount(&question.body, 1)
+        putText(&question.body, one.topic)
+        putCount(&question.body, 1)
+        question.body.PushBig(one.partition, 4)
+        putNumber(&question.body, one.next, 8)
+        putNoText(&question.body)
+        const talking = spawn askLine(at.calls.clone(), $question)
+        const done = $talking.wait()
+        fault = commitFault($done)
+        const again = mustJoin(fault)
+        if again.IsSome() {
+            return handled {
+                farewell = .None
+                fault = again
+                unsaved = .Some(one)
+            }
+        }
+    }
+    const commitOrder { topic partition next round reply } = one
+    // The task may have gone in the meantime.
+    discard reply.send(done { fault = fault })
+    handled { farewell = .None fault = .None unsaved = .None }
+}
+
+// Returns an error that joining again may mend.
+fn mustJoin(fault Option<Error>) Option<Error> {
+    match fault {
+        Some(error): joinFault(error)
+        None: .None
+    }
+}
+
+fn joinFault(error Error) Option<Error> {
+    if isPassing(error) || isSettling(Code(error)) {
+        return .Some(copyError(error))
+    }
+    .None
+}
+
+fn roundIn(held vec.Map<holding>, key String) i64 {
+    var out i64 = -1
+    discard held.Visit(key, fn(one holding) void capture(&out) {
+        out = one.round
+    })
+    out
+}
+
+fn commitFault($done Result<octets.Octets, Error>) Option<Error> {
+    const data = done else error {
+        return .Some(error)
+    }
+    var from = read($data)
+    from.pause()
+    discard from.count()
+    discard from.text()
+    discard from.count()
+    discard from.unsigned(4)
+    const code = from.signed(2)
+    if from.isBad return .Some(damaged())
+    if code == 0 return .None
+    .Some(refused(code))
+}

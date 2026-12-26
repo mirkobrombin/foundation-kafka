@@ -1,0 +1,395 @@
+package kafka
+
+import std.text
+import vec
+
+// Partitions that the same broker leads.
+struct led {
+    address String
+    shares vec.Vec<share>
+}
+
+// Reads partitions until it is dropped, from each broker over a connection of
+// its own.
+task readShares(
+    $config Config,
+    $book Sender<note>,
+    $rule From,
+    $first vec.Vec<share>,
+    $events Sender<Event>,
+    $marks Sender<mark>,
+    isLate bool
+) void {
+    var shares = first
+    var isStale = isLate
+    while !shares.IsEmpty() {
+        if isStale {
+            const resting = pause(250)
+            const isRested = $resting.wait()
+            if !isRested {
+                return
+            }
+        }
+        const planning = spawn plan(
+            book.clone(),
+            $shares,
+            events.clone(),
+            isStale
+        )
+        var groups = $planning.wait()
+        shares = vec.New<share>()
+        if groups.Len() > 1 {
+            const splitting = spawn readApart(
+                $config,
+                $book,
+                $rule,
+                $groups,
+                $events,
+                $marks
+            )
+            $splitting.wait()
+            return
+        }
+        const only = groups.Pop() else {
+            return
+        }
+        const led { address shares as mine } = only
+        isStale = true
+        if address == "" {
+            shares = mine
+            continue
+        }
+        const following = spawn follow(
+            config.Copy(),
+            book.clone(),
+            copyFrom(rule),
+            $address,
+            $mine,
+            events.clone(),
+            marks.clone()
+        )
+        const left = $following.wait()
+        shares = left
+    }
+}
+
+// Reads from each broker on its own, so that none waits for another.
+task readApart(
+    $config Config,
+    $book Sender<note>,
+    $rule From,
+    $groups vec.Vec<led>,
+    $events Sender<Event>,
+    $marks Sender<mark>
+) void {
+    var left = groups
+    var tasks = vec.New<Task<void>>()
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            break
+        }
+        const led { address shares } = next
+        const isLost = address == ""
+        tasks.Push($spawn readShares(
+                config.Copy(),
+                book.clone(),
+                copyFrom(rule),
+                $shares,
+                events.clone(),
+                marks.clone(),
+                isLost
+            ))
+    }
+    while !tasks.IsEmpty() {
+        const next = tasks.Pop() else {
+            return
+        }
+        $next.wait()
+    }
+}
+
+// Puts partitions together by the broker that leads them. Those without one
+// have no address.
+task plan(
+    $book Sender<note>,
+    $shares vec.Vec<share>,
+    $events Sender<Event>,
+    isStale bool
+) vec.Vec<led> {
+    var out = vec.New<led>()
+    var asked = vec.NewMap<bool>()
+    var at usize = 0
+    while at < shares.Len() {
+        const one = shares.At(at, copyShare) else {
+            break
+        }
+        at += 1
+        // Asking once about each topic is enough.
+        const isFirst = !asked.Has(one.topic)
+        discard asked.Set(text.Copy(one.topic), true)
+        const finding = spawn leaderOf(
+            book.clone(),
+            text.Copy(one.topic),
+            one.partition,
+            isStale && isFirst
+        )
+        const found = $finding.wait()
+        var address = ""
+        match found {
+            Ok(leader): {
+                address = leader
+            }
+            Err(error): {
+                if !isPassing(error) {
+                    // Nobody may listen any more.
+                    discard events.send(.Trouble(error = error))
+                }
+            }
+        }
+        join(&out, address, $one)
+    }
+    out
+}
+
+fn join(&out vec.Vec<led>, address String, $share share) void {
+    var held Option<share> = .Some(share)
+    var at usize = 0
+    while at < out.Len() {
+        discard out.Edit(at, fn(&one led) void capture(&held, address) {
+            if text.Compare(one.address, address) != 0 return
+            const taken = replace held with .None
+            const mine = taken else {
+                return
+            }
+            one.shares.Push($mine)
+        })
+        at += 1
+    }
+    const left = held else {
+        return
+    }
+    var shares = vec.New<share>()
+    shares.Push($left)
+    out.Push(led { address = text.Copy(address) shares = shares })
+}
+
+// Reads partitions from the broker that leads them, over a connection for
+// that. Returns them when it does not lead one any more, or cannot be reached.
+task follow(
+    $config Config,
+    $book Sender<note>,
+    $rule From,
+    $address String,
+    $from vec.Vec<share>,
+    $events Sender<Event>,
+    $marks Sender<mark>
+) vec.Vec<share> {
+    const line = openLine(config, address)
+    const following = spawn followOver(
+        line.calls.clone(),
+        $book,
+        $rule,
+        $from,
+        $events,
+        $marks
+    )
+    const left = $following.wait()
+    const closing = spawn closeLine($line)
+    $closing.wait()
+    left
+}
+
+task followOver(
+    $calls Sender<call>,
+    $book Sender<note>,
+    $rule From,
+    $from vec.Vec<share>,
+    $events Sender<Event>,
+    $marks Sender<mark>
+) vec.Vec<share> {
+    var shares = from
+    while true {
+        const question = fetching(shares, 500)
+        const talking = spawn askLine(calls.clone(), $question)
+        const done = $talking.wait()
+        const data = done else error {
+            const telling = spawn complain(events.clone(), $error)
+            $telling.wait()
+            return shares
+        }
+        const caught = readCatches($data, shares) else error {
+            const telling = spawn complain(events.clone(), $error)
+            $telling.wait()
+            return shares
+        }
+        const giving = spawn giveOut(
+            book.clone(),
+            copyFrom(rule),
+            $shares,
+            $caught,
+            events.clone(),
+            marks.clone()
+        )
+        const given = $giving.wait()
+        const progress { shares as later isLost } = given
+        shares = later
+        if isLost return shares
+        // The first partition fills an answer first, so all take turns.
+        const first = shares.Remove(0) else {
+            return shares
+        }
+        shares.Push($first)
+    }
+    shares
+}
+
+// Tells about an error that does not go away on its own, and waits a while.
+task complain($events Sender<Event>, $error Error) void {
+    if isPassing(error) {
+        return
+    }
+    // Nobody may listen any more.
+    discard events.send(.Trouble(error = error))
+    const resting = pause(5000)
+    const isRested = $resting.wait()
+    discard isRested
+}
+
+struct progress {
+    shares vec.Vec<share>
+    // Tells that a partition has moved, or has a fault.
+    isLost bool
+}
+
+task giveOut(
+    $book Sender<note>,
+    $rule From,
+    $from vec.Vec<share>,
+    $caught vec.Vec<catch>,
+    $events Sender<Event>,
+    $marks Sender<mark>
+) progress {
+    var shares = from
+    var left = caught
+    var isLost = false
+    while !left.IsEmpty() {
+        const next = left.Pop() else {
+            break
+        }
+        const catch { topic partition result } = next
+        match result {
+            Ok(piece): {
+                const before = nextOf(shares, topic, partition)
+                const later = piece.Next
+                const giving = spawn givePiece(
+                    events.clone(),
+                    text.Copy(topic),
+                    partition,
+                    roundOf(shares, topic, partition),
+                    $piece
+                )
+                const isGiven = $giving.wait()
+                if !isGiven return progress { shares = shares isLost = true }
+                if later != before {
+                    advance(&shares, topic, partition, later)
+                    // The member may leave the group at this moment.
+                    discard marks.send(mark {
+                        topic = topic
+                        partition = partition
+                        next = later
+                    })
+                }
+            }
+            Err(error): {
+                if Code(error) != 1 {
+                    isLost = true
+                    const telling = spawn complain(events.clone(), $error)
+                    $telling.wait()
+                    continue
+                }
+                // What it wants to read is gone already.
+                const finding = spawn offsetOf(
+                    book.clone(),
+                    text.Copy(topic),
+                    partition,
+                    copyFrom(rule)
+                )
+                const found = $finding.wait()
+                match found {
+                    Ok(offset): advance(&shares, topic, partition, offset)
+                    Err(reason): {
+                        isLost = true
+                    }
+                }
+            }
+        }
+    }
+    progress { shares = shares isLost = isLost }
+}
+
+task givePiece(
+    $events Sender<Event>,
+    $topic String,
+    partition u64,
+    round i64,
+    $piece Piece
+) bool {
+    const Piece { Records Next End } = piece
+    if Records.IsEmpty() return true
+    const behind = End - Next
+    const least i64 = 0
+    const batch = Batch {
+        Topic = topic
+        Partition = partition
+        Records = Records
+        Behind = behind if behind > least else least
+        next = Next
+        round = round
+    }
+    const sent = events.send(.Records(batch = batch))
+    match sent {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn advance(
+    &shares vec.Vec<share>,
+    topic String,
+    partition u64,
+    next i64
+) void {
+    var at usize = 0
+    while at < shares.Len() {
+        discard shares.Edit(at, fn(&one share) void capture(
+                topic,
+                partition,
+                next
+            ) {
+                const isSame = one.partition == partition
+                if isSame && text.Compare(one.topic, topic) == 0 {
+                    one.next = next
+                }
+            })
+        at += 1
+    }
+}
+
+fn roundOf(
+    shares vec.Vec<share>,
+    topic String,
+    partition u64
+) i64 {
+    var out i64 = -1
+    shares.Each(fn(at usize, one share) void capture(
+            &out,
+            topic,
+            partition
+        ) {
+            const isSame = one.partition == partition
+            if isSame && text.Compare(one.topic, topic) == 0 {
+                out = one.round
+            }
+        })
+    out
+}
